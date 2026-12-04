@@ -238,8 +238,8 @@ pub(super) fn text(key: Key) -> &'static str {
              internet may stay blocked; Celata shows this the next time it opens."
         }
         Key::CloseBlockedText => {
-            "Your internet is blocked. If you close Celata now without disconnecting, the block stays in place. \
-             “Disconnect and close” removes it; afterwards your data flows without VPN."
+            "Your internet is blocked. Unblock it before Celata closes? Without the block, your data flows without \
+             VPN. “Keep blocked and close” ends Celata and leaves the block in place."
         }
         Key::CloseOfflineBlockedText => {
             "Your internet is blocked, and the service is not responding. After closing, remove the block in the \

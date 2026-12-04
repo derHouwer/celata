@@ -48,11 +48,45 @@ fn finish(child: std::process::Child, stdin: &str) -> Run {
     }
 }
 
+/// A folder of links to every program on the real `PATH` except `celata`. The script looks for an installed
+/// Celata with `command -v celata` (a hand-made setup); a package installed on the machine running the tests
+/// must not change what the tests see. The first program of a name on the real `PATH` wins, as in a shell.
+fn path_without_celata() -> &'static str {
+    static PATH_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH_DIR.get_or_init(|| {
+        // One folder for all runs (not removed, so it does not pile up). It is built next to its final place and
+        // moved there in one step, so a second test run at the same time never sees it half built.
+        let target = std::env::temp_dir().join("celata-einrichtung-path");
+        if !target.is_dir() {
+            let build = std::env::temp_dir().join(format!("celata-einrichtung-path-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&build);
+            fs::create_dir_all(&build).expect("folder for the test PATH");
+            let real = std::env::var_os("PATH").unwrap_or_default();
+            for folder in std::env::split_paths(&real) {
+                let Ok(entries) = fs::read_dir(&folder) else { continue };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name == "celata" {
+                        continue;
+                    }
+                    // Fails for a name that is already linked: the earlier folder wins.
+                    let _ = std::os::unix::fs::symlink(entry.path(), build.join(&name));
+                }
+            }
+            if fs::rename(&build, &target).is_err() {
+                // Another run was faster; use its folder.
+                let _ = fs::remove_dir_all(&build);
+            }
+        }
+        target.to_string_lossy().into_owned()
+    })
+}
+
 fn base_command() -> Command {
     let mut command = Command::new("bash");
     command
         .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("PATH", path_without_celata())
         .env("HOME", "/nonexistent")
         .env("LC_ALL", "C")
         .env("SCRIPT", script_path())
@@ -285,7 +319,7 @@ fn version_and_help_answer_without_touching_the_system() {
     let version = run_script(&["--version"], &[], "");
     assert_eq!(
         (version.code, version.out.trim()),
-        (0, "celata-setup 0.9.0-1"),
+        (0, "celata-setup 0.9.1-1"),
         "{}",
         version.err
     );
@@ -870,9 +904,9 @@ fn os_release_is_read_as_text_and_never_run() {
 
 #[test]
 fn package_files_are_named_like_the_build_names_them() {
-    assert_eq!(out("package_file deb"), "celata_0.9.0-1_amd64.deb");
-    assert_eq!(out("package_file rpm"), "celata-0.9.0-1.x86_64.rpm");
-    assert_eq!(out("package_file arch"), "celata-0.9.0-1-x86_64.pkg.tar.zst");
+    assert_eq!(out("package_file deb"), "celata_0.9.1-1_amd64.deb");
+    assert_eq!(out("package_file rpm"), "celata-0.9.1-1.x86_64.rpm");
+    assert_eq!(out("package_file arch"), "celata-0.9.1-1-x86_64.pkg.tar.zst");
     let dist = root().join("dist");
     if dist.join("SHA256SUMS").exists() {
         let sums = fs::read_to_string(dist.join("SHA256SUMS")).unwrap();
@@ -893,8 +927,8 @@ fn versions_are_compared_like_sort_v() {
         ("0.106", "0.106", true),
         ("121", "0.106", true),
         ("124", "0.106", true),
-        ("0.9.0-1", "0.9.0-2", false),
-        ("0.9.0-2", "0.9.0-1", true),
+        ("0.9.1-1", "0.9.1-2", false),
+        ("0.9.1-2", "0.9.1-1", true),
         ("0.9", "0.10", false),
     ];
     for (have, need, expected) in cases {
@@ -973,11 +1007,11 @@ fn each_family_has_its_package_manager_commands() {
 #[test]
 fn installed_versions_are_read_from_the_answer_of_the_package_manager() {
     let cases = [
-        ("deb", "install ok installed 0.9.0-1", Some("0.9.0-1")),
-        ("deb", "deinstall ok config-files 0.9.0-1", None),
-        ("rpm", "0.9.0-1", Some("0.9.0-1")),
+        ("deb", "install ok installed 0.9.1-1", Some("0.9.1-1")),
+        ("deb", "deinstall ok config-files 0.9.1-1", None),
+        ("rpm", "0.9.1-1", Some("0.9.1-1")),
         ("rpm", "package celata is not installed", None),
-        ("arch", "celata 0.9.0-1", Some("0.9.0-1")),
+        ("arch", "celata 0.9.1-1", Some("0.9.1-1")),
         ("arch", "error: package 'celata' was not found", None),
     ];
     for (family, answer, expected) in cases {
@@ -1478,12 +1512,12 @@ const SCRIPT_BODY: &str = "celata setup script body\n";
 #[test]
 fn a_line_of_sha256sums_is_found_by_its_whole_name() {
     let sums = "$FIXTURES/sums/SHA256SUMS-ok";
-    let found = out(&format!("sums_line_for celata_0.9.0-1_amd64.deb \"{sums}\""));
+    let found = out(&format!("sums_line_for celata_0.9.1-1_amd64.deb \"{sums}\""));
     assert_eq!(found.len(), 64);
-    let other = out(&format!("sums_line_for celata_0.9.0-1_amd64.deb.old \"{sums}\""));
+    let other = out(&format!("sums_line_for celata_0.9.1-1_amd64.deb.old \"{sums}\""));
     assert_ne!(found, other, "a longer name has its own line");
     assert_eq!(
-        bash(&format!("sums_line_for celata_0.9.0-1_amd64 \"{sums}\"")).code,
+        bash(&format!("sums_line_for celata_0.9.1-1_amd64 \"{sums}\"")).code,
         1,
         "never a match on part of a name"
     );
@@ -1493,9 +1527,9 @@ fn a_line_of_sha256sums_is_found_by_its_whole_name() {
 
 fn verify(scratch: &Scratch, sums: &str, content: &str) -> i32 {
     let s = scratch.s();
-    write_file(&scratch.path().join("celata_0.9.0-1_amd64.deb"), content);
+    write_file(&scratch.path().join("celata_0.9.1-1_amd64.deb"), content);
     bash(&format!(
-        "verify_file \"{s}/celata_0.9.0-1_amd64.deb\" \"{sums}\"; echo \"rc=$? sum=$EXPECTED_SUM\" >&2; exit 0"
+        "verify_file \"{s}/celata_0.9.1-1_amd64.deb\" \"{sums}\"; echo \"rc=$? sum=$EXPECTED_SUM\" >&2; exit 0"
     ))
     .err
     .split("rc=")
@@ -1539,7 +1573,7 @@ fn a_file_is_checked_against_sha256sums_with_four_different_failures() {
         run.err
     );
     let kept = out(&format!(
-        "verify_file \"{s}/celata_0.9.0-1_amd64.deb\" \"$FIXTURES/sums/SHA256SUMS-ok\"; printf %s \"$EXPECTED_SUM\""
+        "verify_file \"{s}/celata_0.9.1-1_amd64.deb\" \"$FIXTURES/sums/SHA256SUMS-ok\"; printf %s \"$EXPECTED_SUM\""
     ));
     assert_eq!(
         kept.len(),
@@ -1579,8 +1613,8 @@ fn the_script_checks_itself_against_its_own_line() {
 #[test]
 fn the_download_address_is_the_release_page_of_this_version() {
     assert_eq!(
-        out("download_url celata_0.9.0-1_amd64.deb"),
-        "https://github.com/derHouwer/celata/releases/download/v0.9.0/celata_0.9.0-1_amd64.deb"
+        out("download_url celata_0.9.1-1_amd64.deb"),
+        "https://github.com/derHouwer/celata/releases/download/v0.9.1/celata_0.9.1-1_amd64.deb"
     );
 }
 
@@ -1616,12 +1650,12 @@ fn a_file_next_to_the_script_wins_over_a_download() {
     let scratch = Scratch::new("locate-local");
     let s = scratch.s();
     let snippet = format!(
-        "{}printf '%s' \"$FAKE_BODY\" > \"$SCRIPT_DIR/celata_0.9.0-1_amd64.deb\"; locate_package 1; echo \"$PKG_FROM|$PKG_PATH|${{#EXPECTED_SUM}}\"",
+        "{}printf '%s' \"$FAKE_BODY\" > \"$SCRIPT_DIR/celata_0.9.1-1_amd64.deb\"; locate_package 1; echo \"$PKG_FROM|$PKG_PATH|${{#EXPECTED_SUM}}\"",
         locate_prelude(&scratch)
     );
     let run = run_bash(&snippet, &[("FAKE_BODY", PACKAGE_BODY)], "");
     assert_eq!(run.code, 0, "{}", run.err);
-    assert_eq!(run.out.trim(), format!("local|{s}/dl/celata_0.9.0-1_amd64.deb|64"));
+    assert_eq!(run.out.trim(), format!("local|{s}/dl/celata_0.9.1-1_amd64.deb|64"));
     assert!(!scratch.path().join("log").exists(), "no download");
 }
 
@@ -1637,12 +1671,12 @@ fn a_missing_file_is_downloaded_and_checked() {
     assert_eq!(run.code, 0, "{}", run.err);
     assert_eq!(
         run.out.lines().last().unwrap(),
-        format!("download|{s}/work/celata_0.9.0-1_amd64.deb")
+        format!("download|{s}/work/celata_0.9.1-1_amd64.deb")
     );
     let log = fs::read_to_string(scratch.path().join("log")).unwrap();
     assert_eq!(
         log.trim(),
-        "FETCH https://github.com/derHouwer/celata/releases/download/v0.9.0/celata_0.9.0-1_amd64.deb"
+        "FETCH https://github.com/derHouwer/celata/releases/download/v0.9.1/celata_0.9.1-1_amd64.deb"
     );
     let dry = run_bash(
         &format!(
@@ -1672,7 +1706,7 @@ fn a_wrong_sum_stops_the_run_and_deletes_the_download() {
         run.err
     );
     assert!(
-        !scratch.path().join("work/celata_0.9.0-1_amd64.deb").exists(),
+        !scratch.path().join("work/celata_0.9.1-1_amd64.deb").exists(),
         "the file is deleted"
     );
     let german = run_bash(
@@ -1700,7 +1734,7 @@ fn without_sha256sums_nothing_is_downloaded_or_used() {
         !scratch.path().join("log").exists(),
         "no download without a way to check it"
     );
-    let local = format!("{prelude}printf x > \"$SCRIPT_DIR/celata_0.9.0-1_amd64.deb\"; locate_package 1");
+    let local = format!("{prelude}printf x > \"$SCRIPT_DIR/celata_0.9.1-1_amd64.deb\"; locate_package 1");
     assert_eq!(
         run_bash(&local, &[], "").code,
         3,
@@ -1756,14 +1790,14 @@ fn the_record_is_read_and_written_without_losing_unknown_keys() {
     let s = scratch.s();
     write_file(
         &scratch.path().join("state"),
-        "# comment\nformat=1\npackage=setup\npackage_version=0.9.0-1\ndropin=/etc/x.conf\nuser=anna\nfuture_key=keep me\n",
+        "# comment\nformat=1\npackage=setup\npackage_version=0.9.1-1\ndropin=/etc/x.conf\nuser=anna\nfuture_key=keep me\n",
     );
     let again = out(&format!(
         "load_state \"{s}/state\"; state_add_user bob; state_add_user anna; render_state"
     ));
     assert_eq!(
         again,
-        "# Written by celata-setup.sh. Lists what the script set up itself.\nformat=1\npackage=setup\npackage_version=0.9.0-1\ndropin=/etc/x.conf\nuser=anna bob\nfuture_key=keep me"
+        "# Written by celata-setup.sh. Lists what the script set up itself.\nformat=1\npackage=setup\npackage_version=0.9.1-1\ndropin=/etc/x.conf\nuser=anna bob\nfuture_key=keep me"
     );
     let round = out(&format!(
         "load_state \"{s}/state\"; render_state > \"{s}/out\"; load_state \"{s}/out\"; render_state"
@@ -2102,9 +2136,9 @@ fn log(scratch: &Scratch) -> Vec<String> {
 
 /// Facts for a package step; the package file exists in the scratch folder.
 fn package_step(scratch: &Scratch) -> String {
-    write_file(&scratch.path().join("celata_0.9.0-1_amd64.deb"), "package");
+    write_file(&scratch.path().join("celata_0.9.1-1_amd64.deb"), "package");
     format!(
-        "CL_FAMILY=deb; PKG_PATH=\"{}/celata_0.9.0-1_amd64.deb\"; EXPECTED_SUM=abc123; STATE=(); PKG_STATE=none; ",
+        "CL_FAMILY=deb; PKG_PATH=\"{}/celata_0.9.1-1_amd64.deb\"; EXPECTED_SUM=abc123; STATE=(); PKG_STATE=none; ",
         scratch.s()
     )
 }
@@ -2119,18 +2153,18 @@ fn the_package_is_copied_checked_again_and_only_the_copy_is_installed() {
     );
     let run = bash(&snippet);
     assert_eq!(run.code, 0, "{}", run.err);
-    assert!(run.out.contains("rc=0 setup 0.9.0-1"), "{}", run.out);
+    assert!(run.out.contains("rc=0 setup 0.9.1-1"), "{}", run.out);
     assert_eq!(
         log(&scratch),
         [
             "AS_ROOT mktemp -d -p /var/tmp celata-setup.XXXXXXXX",
             "AS_ROOT chmod 0755 -- /var/tmp/celata-setup.TESTDIR1",
             &format!(
-                "AS_ROOT install -m 0644 -- {}/celata_0.9.0-1_amd64.deb /var/tmp/celata-setup.TESTDIR1/celata_0.9.0-1_amd64.deb",
+                "AS_ROOT install -m 0644 -- {}/celata_0.9.1-1_amd64.deb /var/tmp/celata-setup.TESTDIR1/celata_0.9.1-1_amd64.deb",
                 scratch.s()
             ),
-            "AS_ROOT sha256sum -- /var/tmp/celata-setup.TESTDIR1/celata_0.9.0-1_amd64.deb",
-            "AS_ROOT env DEBIAN_FRONTEND=noninteractive apt-get install -y /var/tmp/celata-setup.TESTDIR1/celata_0.9.0-1_amd64.deb",
+            "AS_ROOT sha256sum -- /var/tmp/celata-setup.TESTDIR1/celata_0.9.1-1_amd64.deb",
+            "AS_ROOT env DEBIAN_FRONTEND=noninteractive apt-get install -y /var/tmp/celata-setup.TESTDIR1/celata_0.9.1-1_amd64.deb",
             "AS_ROOT rm -rf -- /var/tmp/celata-setup.TESTDIR1",
         ]
     );
@@ -2174,13 +2208,13 @@ fn every_family_hands_the_checked_copy_to_its_package_manager() {
     for (family, file, expected) in [
         (
             "rpm",
-            "celata-0.9.0-1.x86_64.rpm",
-            "dnf install -y /var/tmp/celata-setup.TESTDIR1/celata-0.9.0-1.x86_64.rpm",
+            "celata-0.9.1-1.x86_64.rpm",
+            "dnf install -y /var/tmp/celata-setup.TESTDIR1/celata-0.9.1-1.x86_64.rpm",
         ),
         (
             "arch",
-            "celata-0.9.0-1-x86_64.pkg.tar.zst",
-            "pacman -U --noconfirm --needed /var/tmp/celata-setup.TESTDIR1/celata-0.9.0-1-x86_64.pkg.tar.zst",
+            "celata-0.9.1-1-x86_64.pkg.tar.zst",
+            "pacman -U --noconfirm --needed /var/tmp/celata-setup.TESTDIR1/celata-0.9.1-1-x86_64.pkg.tar.zst",
         ),
     ] {
         let scratch = Scratch::new(&format!("step-{family}"));
@@ -2208,7 +2242,7 @@ fn an_update_keeps_the_origin_and_a_reinstall_restores_files() {
         package_step(&scratch)
     );
     let run = bash(&snippet);
-    assert!(run.out.contains("preexisting 0.9.0-1"), "{}", run.out);
+    assert!(run.out.contains("preexisting 0.9.1-1"), "{}", run.out);
     assert!(
         log(&scratch)
             .iter()
@@ -2388,7 +2422,7 @@ fn a_dry_run_command_is_shown_with_the_exact_command_line() {
     ));
     assert!(
         run.out.contains(
-            "1. Install the Celata package (dnf install -y /var/tmp/celata-setup.XXXXXXXX/celata-0.9.0-1.x86_64.rpm)"
+            "1. Install the Celata package (dnf install -y /var/tmp/celata-setup.XXXXXXXX/celata-0.9.1-1.x86_64.rpm)"
         ),
         "{}",
         run.out
@@ -2420,7 +2454,7 @@ fn healthy(scratch: &Scratch) -> String {
          is_blocked() {{ return 1; }}; \
          evaluate_client() {{ CLIENT_PATH=/opt/hide.me/hide.me; CLIENT_DIR=/opt/hide.me; CLIENT_STATE=ok; CLIENT_LIST=($CLIENT_PATH); }}; \
          service_client_version() {{ printf 0.9.14; }}; token_present() {{ return 0; }}; \
-         installed_package_version() {{ printf 0.9.0-1; }}; \
+         installed_package_version() {{ printf 0.9.1-1; }}; \
          PACKAGE_UNIT=\"$S/pkg.service\"; PACKAGE_RULE=\"$S/pkg.rules\"; PACKAGE_SYSUSERS=\"$S/sysusers.conf\"; \
          MANUAL_UNIT=\"$S/manual.service\"; MANUAL_PROGRAM=\"$S/manual-celata\"; STATE_FILE=\"$S/state\"; DROPIN_FILE=\"$S/50.conf\"; \
          etc_rule_state() {{ echo absent; }}; unit_show() {{ cat \"$FIXTURES/systemctl-show/package-deb.txt\"; }}; \
@@ -2478,7 +2512,7 @@ fn the_check_shows_all_fourteen_findings_in_order_and_changes_nothing() {
         assert!(allowed.contains(&mark.as_str()), "{name} shows {mark}");
     }
     assert!(
-        run.out.contains("Celata 0.9.0 setup") && run.out.contains("Nothing is missing."),
+        run.out.contains("Celata 0.9.1 setup") && run.out.contains("Nothing is missing."),
         "{}",
         run.out
     );
@@ -2529,7 +2563,7 @@ fn the_check_in_german_uses_the_words_of_celata() {
     );
     assert_eq!(run.code, 0, "{}", run.out);
     for word in [
-        "Celata 0.9.0 – Einrichtung",
+        "Celata 0.9.1 – Einrichtung",
         "Dienst-Datei",
         "Regel für polkit",
         "Leiste für Symbole",
@@ -2600,14 +2634,14 @@ fn the_dry_run_shows_the_plan_and_calls_neither_rights_nor_network() {
     assert!(!run.out.contains("WAS-CALLED"), "{}", run.out);
     assert!(
         run.out.contains(
-            "would download: https://github.com/derHouwer/celata/releases/download/v0.9.0/celata-0.9.0-1.x86_64.rpm"
+            "would download: https://github.com/derHouwer/celata/releases/download/v0.9.1/celata-0.9.1-1.x86_64.rpm"
         ),
         "{}",
         run.out
     );
     assert!(
         run.out
-            .contains("would run: dnf install --assumeno /var/tmp/celata-setup.XXXXXXXX/celata-0.9.0-1.x86_64.rpm"),
+            .contains("would run: dnf install --assumeno /var/tmp/celata-setup.XXXXXXXX/celata-0.9.1-1.x86_64.rpm"),
         "{}",
         run.out
     );
@@ -2648,12 +2682,12 @@ fn the_dry_run_stops_where_a_real_run_would_stop() {
         "the way to the guide of hide.me: {}",
         none.out
     );
-    write_file(&scratch.path().join("empty/celata-0.9.0-1.x86_64.rpm"), "wrong");
+    write_file(&scratch.path().join("empty/celata-0.9.1-1.x86_64.rpm"), "wrong");
     let script_sum = out("sha256sum \"$SCRIPT\" | cut -d' ' -f1");
     write_file(
         &scratch.path().join("empty/SHA256SUMS"),
         &format!(
-            "{}  celata-0.9.0-1.x86_64.rpm\n{script_sum}  celata-setup.sh\n",
+            "{}  celata-0.9.1-1.x86_64.rpm\n{script_sum}  celata-setup.sh\n",
             "0".repeat(64)
         ),
     );
@@ -2688,7 +2722,7 @@ fn fresh_world(scratch: &Scratch) -> String {
     format!(
         "{}installed_package_version() {{ return 1; }}; PACKAGE_RULE=\"$S/none\"; getent() {{ [[ -e \"$S/group-made\" ]] && echo 'celata:x:990:'; }}; \
          id() {{ echo 'tester'; }}; sudo_available() {{ return 0; }}; \
-         locate_package() {{ PKG_PATH=\"$S/celata-0.9.0-1.x86_64.rpm\"; PKG_FROM=local; EXPECTED_SUM=abc; }}; \
+         locate_package() {{ PKG_PATH=\"$S/celata-0.9.1-1.x86_64.rpm\"; PKG_FROM=local; EXPECTED_SUM=abc; }}; \
          probe_package() {{ echo PROBE; }}; fetch() {{ echo FETCH-WAS-CALLED; }}; \
          as_root() {{ local IFS=' '; echo \"AS_ROOT $*\" >&2; case \"$1\" in \
            mktemp) echo /var/tmp/celata-setup.TESTDIR1 ;; \
@@ -2696,7 +2730,7 @@ fn fresh_world(scratch: &Scratch) -> String {
            dnf) touch \"$S/group-made\" ;; \
          esac; }}; ",
         healthy(scratch)
-    ) + &format!("printf x > \"{s}/celata-0.9.0-1.x86_64.rpm\"; ")
+    ) + &format!("printf x > \"{s}/celata-0.9.1-1.x86_64.rpm\"; ")
 }
 
 #[test]
@@ -2717,7 +2751,7 @@ fn a_set_up_run_shows_the_plan_asks_once_and_works_through_the_steps() {
         "no rights before the question is answered"
     );
     assert!(
-        position("AS_ROOT dnf install -y /var/tmp/celata-setup.TESTDIR1/celata-0.9.0-1.x86_64.rpm")
+        position("AS_ROOT dnf install -y /var/tmp/celata-setup.TESTDIR1/celata-0.9.1-1.x86_64.rpm")
             < position("AS_ROOT usermod -aG celata -- tester")
     );
     assert!(position("AS_ROOT usermod -aG celata -- tester") < position("AS_ROOT mv -f -- "));
@@ -2851,7 +2885,7 @@ fn linux_mint_22_is_tested_and_asks_nothing() {
         run.out
     );
     assert!(
-        run.out.contains("celata_0.9.0-1_amd64.deb"),
+        run.out.contains("celata_0.9.1-1_amd64.deb"),
         "the package of Ubuntu 24.04 is used: {}",
         run.out
     );

@@ -9,8 +9,8 @@
 // neither `Theme` nor `@tr` reach it. The built-in properties `icon` and `tooltip` are not visible from Rust,
 // hence the two properties that feed them. `visible` is switched with `show()` and `hide()`.
 //
-// Slint passes neither `checked` nor icons of entries to the system tray under Linux; Rust therefore puts "✓ "
-// in front of the connected location and `checked` is set for a later Slint version.
+// Slint 1.19 passes `checked` to the system tray only for entries with `checkable: true`. Celata sets only
+// `checked` and keeps "✓ " in the text, which Rust puts in front of the connected location.
 
 // A location: favourite, place of a country, streaming server.
 export struct TrayPlace {

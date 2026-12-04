@@ -96,11 +96,14 @@ system replaces that file whenever the network changes, and the client could the
 
 Version 0.8.1 has been through a structured self-review of all hand-written code (clean code, outdated
 elements, security) with automated tools and an AI assistant; every finding was fixed or is listed as
-deferred. The changes since then (version 0.9.0) have been through a security review of their own, both with
-automated tools and an AI assistant: the rule for polkit and the start of the service, the setup script, the use
+deferred. The changes of version 0.9.0 have been through a security review of their own, with automated
+tools and an AI assistant: the rule for polkit and the start of the service, the setup script, the use
 of the session bus (menu, notifications, a second start), the check for new versions, the entry for the start
 at login, the command line and the new third-party libraries. Details and the sensitive places of the code are
 described in [docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md).
+
+The changes in version 0.9.1 have been through such a review as well: the question on closing that can lift a
+block of the internet, showing and hiding the window, and the third-party libraries that came with Slint 1.19.1.
 
 Every change is checked with `cargo test`, `cargo clippy`, `cargo fmt --check`, `cargo audit` and
 `cargo deny`. Hand-written code forbids `unsafe`.

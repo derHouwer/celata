@@ -29,6 +29,17 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.9.1" date="2026-12-04">
+      <description>
+        <p>New in this version:</p>
+        <ul>
+          <li>New button "Hide to system tray" removes the window and its entry in the task bar</li>
+          <li>Closing while the internet is blocked offers to unblock it</li>
+          <li>A covered or minimized window comes to the front from the tray icon, its menu and a second start</li>
+          <li>Built with Slint 1.19.1; building from source needs Rust 1.95 or newer</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-11-26">
       <description>
         <p>New in this version:</p>

@@ -63,7 +63,8 @@ window.
 | `donation` | The donation link and handing it to the browser with `xdg-open`. |
 | `look` | Derives what the interface shows from state and lists: colours of the status dot, the main button, rows of the location list, the menu of the tray icon (`tray_menu`) and what a choice in that menu does in the current state (`menu_decision`). The interface itself decides nothing that depends on state. |
 | `presence` | Whether the system tray is there and lists the icon of this process, asked on the session bus every two seconds. The icon is created only once the tray exists. |
-| `background` | What closing the window does with "Keep running after closing", how a start at login begins, and when a hidden window has to come back because the icon is gone. |
+| `background` | When the window may be hidden (only while the icon is shown), whether by the button "Hide to system tray" or on closing with "Keep running after closing", how a start at login begins, and when a hidden window has to come back because the icon is gone. |
+| `front` | Bringing the window to the front: whether it has to be shown, left alone or hidden and shown anew, and the size and maximised state to restore afterwards. |
 | `notify` | Which change of state is worth a desktop notification and its text (country and place, never a host name), and the thread that sends it on the session bus. |
 | `autostart` | The own entry in `~/.config/autostart` for "Start at login"; the file itself is the state of the switch, a foreign entry is never touched. |
 | `instance` | Only one running window: a name on the session bus with the single method `Activate()`; a second start calls it and ends. |
@@ -95,6 +96,20 @@ avoided:
   Celata keeps running with its icon. Every way of quitting goes through one function that hides window and icon
   and stops the loop.
 - The menu of the tray icon is built from the same parts as the window and handed over only when it changed.
+- Under Wayland a program can neither raise nor focus its own window; the usual calls do nothing there. A window
+  without focus is therefore brought to the front by hiding it and showing it anew (`front`): the desktop gets a
+  new window and gives it the focus, while page, scroll positions and open dialogs stay. Celata waits 300 ms
+  first, because an open menu of the desktop holds the focus for a moment. All ways to the window go through
+  `bring_window_back`; `show_window` is the only place that shows it after the start, `mark_hidden` the only one
+  that notes it as hidden and remembers size and maximised state.
+- The button "Hide to system tray" in the top bar exists only while the icon is surely there. Hiding changes
+  nothing else and sends nothing to the service.
+- Closing while the internet is blocked asks whether to lift the block. Only that explicit answer sends
+  `/destroy` (`Monitor::begin_close_unblock`), and Celata ends only if it succeeds.
+- A question opened from the tray menu brings the window to the front; one that arises in the window itself
+  never pulls anyone out of another program.
+- Text without a font family uses the sans-serif font of the system (`use_sans_serif_font`); Slint on its own
+  would ask for "system-ui" first, which can be another font.
 
 ## Interface (`ui/`)
 
@@ -169,6 +184,7 @@ never uses `GET /serverList` (it overwrites the configuration of the service).
 - `tests/daemon_ablauf.rs` and `tests/einstellungen.rs` run the logic against a fake service on a test
   socket (`tests/support`).
 - `tests/sprachen.rs` checks the translations, `tests/kontrast.rs` the colour contrasts of both appearances, `tests/aussehen.rs` the wiring of the appearance,
+  `tests/fenster.rs` the ways to show and hide the window and the question on closing,
   `tests/spendenhinweis.rs` that only `src/donation.rs` knows the donation link, `tests/bester_standort.rs`
   and `tests/symbolmenue.rs` that "Best location", the tray menu and the work in the background send nothing
   into the network and that only the version check asks GitHub.

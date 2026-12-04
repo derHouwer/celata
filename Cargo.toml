@@ -3,9 +3,9 @@ members = ["crates/celata-ui"]
 
 # The one place that defines the version of Celata. Both packages inherit it.
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 license = "GPL-3.0-only"
 publish = false
 
@@ -34,9 +34,12 @@ assert_is_empty = "allow"
 # (feature 011, the owner's decision of 2026-11-18). Accessibility stays on. Wayland is the supported session; X11 is
 # enabled so that Celata starts there at all, but it is untested. `compat-1-2` is mandatory for Slint as
 # soon as the default features are off. `unstable-winit-030` gives access to the winit window, the only way to tell
-# whether the window has the focus (notifications appear only while it is not in front). It brings no new crates;
-# Slint may rename or drop it in a later version, then the build fails visibly.
-slint = { version = "1.18.1", default-features = false, features = [
+# whether the window has the focus (notifications, bringing the window to the front) and to maximise it again after
+# showing it anew. It brings no new crates; Slint may rename or drop it in a later version, then the build fails
+# visibly. `unstable-fontique-012` keeps the
+# font of Celata: since 1.19 Slint asks for "system-ui" before "sans-serif" (see `use_sans_serif_font`). It brings no
+# new crates either.
+slint = { version = "1.19.1", default-features = false, features = [
     "std",
     "compat-1-2",
     "backend-winit-wayland",
@@ -45,6 +48,7 @@ slint = { version = "1.18.1", default-features = false, features = [
     "accessibility",
     "system-tray",
     "unstable-winit-030",
+    "unstable-fontique-012",
 ] }
 
 [package]
@@ -75,7 +79,7 @@ celata-ui = { path = "crates/celata-ui" }
 ureq = "3.5.2"
 # Draws the logo as a pixel image for the system tray icon, which takes no SVG. Already in the tree through
 # Slint in the same version; no default features, the logo needs neither text nor raster images.
-resvg = { version = "=0.48.1", default-features = false }
+resvg = { version = "=0.49.0", default-features = false }
 # Session bus of the user: tray icon present, desktop notifications, only one running window. Already in the tree
 # through the system tray in the same version; `blocking-api` adds no crates.
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }

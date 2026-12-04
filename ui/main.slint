@@ -8,8 +8,8 @@
 import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    AppearanceButton, Card, CommandBox, ConfirmDialog, DonationCard, DonationTexts, NavItem, PrimaryButton,
-    SecondaryButton, StatusDot, Toast,
+    AppearanceButton, Card, CommandBox, ConfirmDialog, DonationCard, DonationTexts, HideButton, NavItem,
+    PrimaryButton, SecondaryButton, StatusDot, Toast,
 } from "widgets.slint";
 import { LocationItem, LocationsView } from "locations.slint";
 import { DetailsRow, FavoriteItem, HintRow, OverviewView } from "overview.slint";
@@ -90,7 +90,8 @@ export component MainWindow inherits Window {
     // Question on closing
     in-out property <bool> dialog-open;
     in property <string> dialog-text;
-    in property <bool> dialog-offers-disconnect;
+    // First button of the question: "disconnect", "unblock" or "none"
+    in property <string> dialog-primary: "none";
     in property <string> dialog-keep-label;
     in property <string> dialog-command;
 
@@ -151,6 +152,10 @@ export component MainWindow inherits Window {
     in property <bool> autostart-foreign;
     in property <string> autostart-note;
     in property <bool> tray-shown: true;
+    // The icon is surely in the system tray: only then the header offers to hide the window. Unlike
+    // `tray-shown`, which only serves the page of settings, it starts out false.
+    in property <bool> tray-present: false;
+    callback hide-to-tray();
     in property <bool> update-check;
     callback notifications-toggled(bool);
     callback keep-running-toggled(bool);
@@ -189,6 +194,8 @@ export component MainWindow inherits Window {
     callback disconnect();
     callback close-disconnect();
     callback close-keep();
+    // "Unblock internet" in the question on closing: lift the block, then close
+    callback close-unblock();
     callback unblock-request();
     callback unblock-confirm();
     callback unblock-cancel();
@@ -249,7 +256,16 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
                 }
 
-                // First stop of the Tab key: it comes before the sidebar in the tree.
+                // First stops of the Tab key: these buttons come before the sidebar in the tree.
+                if root.tray-present: VerticalLayout {
+                    alignment: center;
+                    HideButton {
+                        clicked => {
+                            root.hide-to-tray();
+                        }
+                    }
+                }
+
                 VerticalLayout {
                     alignment: center;
                     AppearanceButton {
@@ -581,72 +597,6 @@ export component MainWindow inherits Window {
         }
     }
 
-    // --- Question on closing ---
-    if root.dialog-open: Rectangle {
-        width: 100%;
-        height: 100%;
-        background: Theme.scrim;
-
-        // Catch clicks on the window behind
-        TouchArea { }
-
-        Card {
-            width: min(parent.width - 32px, 420px);
-            height: dialog-layout.preferred-height;
-            drop-shadow-blur: 12px;
-            drop-shadow-color: Theme.shadow-dialog;
-
-            dialog-layout := VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-
-                Text {
-                    text: @tr("Close Celata?");
-                    font-size: 18px;
-                    font-weight: 600;
-                    color: Theme.text;
-                }
-
-                Text {
-                    text: root.dialog-text;
-                    wrap: word-wrap;
-                    font-size: 14px;
-                    color: Theme.text;
-                }
-
-                if root.dialog-command != "": CommandBox {
-                    command: root.dialog-command;
-                }
-
-                VerticalLayout {
-                    spacing: 8px;
-
-                    if root.dialog-offers-disconnect: PrimaryButton {
-                        text: @tr("Disconnect and close");
-                        icon-field: false;
-                        clicked => {
-                            root.close-disconnect();
-                        }
-                    }
-
-                    SecondaryButton {
-                        text: root.dialog-keep-label;
-                        clicked => {
-                            root.close-keep();
-                        }
-                    }
-
-                    SecondaryButton {
-                        text: @tr("Cancel");
-                        clicked => {
-                            root.dialog-open = false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // --- About Celata ---
     // Same make as the question on closing; the texts are single lines. Escape closes it as well.
     if root.about-open: Rectangle {
@@ -795,6 +745,93 @@ export component MainWindow inherits Window {
                         icon-field: false;
                         clicked => {
                             root.unblock-cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Question on closing ---
+    // Last in the file, so that it lies above "About Celata" and the warning before unblocking. With a blocked
+    // internet it takes the shape of that warning and offers three ways.
+    if root.dialog-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.scrim;
+
+        // Catch clicks on the window behind
+        TouchArea { }
+
+        Card {
+            width: min(parent.width - 32px, 420px);
+            height: dialog-layout.preferred-height;
+            border-width: root.dialog-primary == "unblock" ? 2px : 1px;
+            border-color: root.dialog-primary == "unblock" ? Theme.alert-fg : Theme.card-border;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: Theme.shadow-dialog;
+
+            dialog-layout := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                Text {
+                    text: root.dialog-primary == "unblock" ? @tr("Unblock internet?") : @tr("Close Celata?");
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: root.dialog-primary == "unblock" ? Theme.alert-fg : Theme.text;
+                }
+
+                Text {
+                    text: root.dialog-text;
+                    wrap: word-wrap;
+                    font-size: 14px;
+                    color: Theme.text;
+                }
+
+                if root.dialog-command != "": CommandBox {
+                    command: root.dialog-command;
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+
+                    if root.dialog-primary == "unblock": SecondaryButton {
+                        text: @tr("Unblock internet");
+                        danger: true;
+                        clicked => {
+                            root.close-unblock();
+                        }
+                    }
+
+                    if root.dialog-primary == "disconnect": PrimaryButton {
+                        text: @tr("Disconnect and close");
+                        icon-field: false;
+                        clicked => {
+                            root.close-disconnect();
+                        }
+                    }
+
+                    SecondaryButton {
+                        text: root.dialog-keep-label;
+                        clicked => {
+                            root.close-keep();
+                        }
+                    }
+
+                    // As in the warning, "Cancel" stands out when the other way removes the protection.
+                    if root.dialog-primary == "unblock": PrimaryButton {
+                        text: @tr("Cancel");
+                        icon-field: false;
+                        clicked => {
+                            root.dialog-open = false;
+                        }
+                    }
+
+                    if root.dialog-primary != "unblock": SecondaryButton {
+                        text: @tr("Cancel");
+                        clicked => {
+                            root.dialog-open = false;
                         }
                     }
                 }

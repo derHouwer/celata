@@ -1,3 +1,14 @@
+celata (0.9.1-1) unstable; urgency=medium
+
+  * New button "Hide to system tray" removes the window and its entry in the
+    task bar
+  * Closing while the internet is blocked offers to unblock it
+  * A covered or minimized window comes to the front from the tray icon, its
+    menu and a second start
+  * Built with Slint 1.19.1; building from source needs Rust 1.95 or newer
+
+ -- derHouwer <355941224+derHouwer@users.noreply.github.com>  Fri, 04 Dec 2026 12:00:00 +0100
+
 celata (0.9.0-1) unstable; urgency=medium
 
   * The state of the connection in colour, an icon with a menu in the system

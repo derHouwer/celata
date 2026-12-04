@@ -651,6 +651,58 @@ export component NavItem inherits Rectangle {
     }
 }
 
+// Button in the header that hides the window in the system tray: no entry in the task bar is left, the icon in
+// the tray brings the window back. Shown only while that icon is there. Made like the button for the appearance;
+// screen readers get the name from `accessible-label`.
+export component HideButton inherits Rectangle {
+    callback clicked;
+
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: touch.pressed ? Theme.sidebar-hover : touch.has-hover ? Theme.topbar-hover : transparent;
+    accessible-role: button;
+    accessible-label: @tr("Hide to system tray");
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+
+        Image {
+            source: @image-url("icons/panel-bottom-close.svg");
+            width: 20px;
+            height: 20px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            colorize: Theme.on-dark;
+            accessible-role: none;
+        }
+
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+
+    if focus.has-focus: Rectangle {
+        width: root.width;
+        height: root.height;
+        border-radius: 6px;
+        border-width: 2px;
+        border-color: Theme.on-dark;
+    }
+}
+
 // Button at the right end of the header that switches between the light and the dark appearance. The icon shows
 // what a click leads to: a moon in the light appearance, a sun in the dark one. It has no tooltip text
 // (`std-widgets.slint` has no building block for it); screen readers get the name from `accessible-label`.

@@ -4,7 +4,7 @@
 # Builds Celata without network access against the vendored crates (Source1), see docs/packaging.md.
 
 Name:           celata
-Version:        0.9.0
+Version:        0.9.1
 # No distribution tag: one package serves every supported Fedora release. It is built on the oldest of them
 # (Fedora 44). Its automatic dependencies name the libraries by their stable sonames, so dnf refuses to
 # install it on a system where one is missing instead of installing a broken program.
@@ -103,6 +103,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.derhouwer.c
 %{_metainfodir}/io.github.derhouwer.celata.metainfo.xml
 
 %changelog
+* Fri Dec 04 2026 derHouwer <355941224+derHouwer@users.noreply.github.com> - 0.9.1-1
+- New button "Hide to system tray" removes the window and its entry in the task bar
+- Closing while the internet is blocked offers to unblock it
+- A covered or minimized window comes to the front from the tray icon, its menu and a second start
+- Built with Slint 1.19.1; building from source needs Rust 1.95 or newer
 * Thu Nov 26 2026 derHouwer <355941224+derHouwer@users.noreply.github.com> - 0.9.0-1
 - The state of the connection in colour, an icon with a menu in the system tray and optional desktop notifications
 - Locations by country, favorite locations and an automatic "Best location"

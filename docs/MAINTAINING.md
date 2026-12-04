@@ -19,17 +19,17 @@ Feedback, bug reports and ideas are welcome, see [CONTRIBUTING.md](../CONTRIBUTI
   (formatting), `cargo audit` (known vulnerabilities in third-party code) and `cargo deny` (licenses and
   origin of third-party code).
 - The packages are built from the published source code in containers without network access, then
-  installed and started once on each supported system (see [Tested on](../README.md#tested-on)).
+  installed and started once on each supported system (see [Tested on](status.md#tested-on)).
 - Some principles hold for every version: Celata runs without administrator rights and never sees a
   password; it contains no `unsafe` code; every text exists in all languages (English and German); text and
   background colours keep a contrast of at least 4.5 : 1; nothing is taken from the hide.me client or from
   hide.me.
-- The state of the security review is described under [Status](../README.md#status) in the README and in
+- The state of the security review is described under [Status](status.md#status) and in
   [SECURITY.md](../SECURITY.md).
 
 ## The hide.me client
 
-Celata 0.9.0 is tested with version 0.9.14 of the hide.me client. The client does not announce changes of
+Celata 0.9.1 is tested with version 0.9.14 of the hide.me client. The client does not announce changes of
 its control interface, and it silently ignores settings it does not know. Therefore:
 
 - Celata shows a notice when the service reports a version other than the tested one.
@@ -38,10 +38,10 @@ its control interface, and it silently ignores settings it does not know. Theref
 - Every new version of Celata names the client version it was tested with, in the README and in the
   changelog.
 - The filters of hide.me stay hidden until a client version that applies them has been tested, see
-  [Known limitations](../README.md#known-limitations).
+  [Known limitations](known-limitations.md).
 
 ## Building it yourself
 
-How to build Celata from source is described in [Building from source](../README.md#building-from-source),
+How to build Celata from source is described in [Manual setup](manual-setup.md#1-build-celata),
 how the packages are built in [docs/packaging.md](packaging.md), and the layout of the code in
 [docs/ARCHITECTURE.md](ARCHITECTURE.md).

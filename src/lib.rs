@@ -18,6 +18,7 @@ pub mod donation;
 pub mod favorites;
 pub mod files;
 pub mod flags;
+pub mod front;
 pub mod i18n;
 pub mod instance;
 pub mod killswitch;

@@ -26,10 +26,16 @@ pub enum CloseOutcome {
     Ask(CloseDialog),
 }
 
+/// The window may be hidden, by the button in the header or on closing, only while the icon is shown: Celata
+/// never goes without a visible way back to it.
+pub fn can_hide(presence: TrayPresence) -> bool {
+    presence == TrayPresence::Shown
+}
+
 /// Closing the window: with "Keep running after closing" on and the icon shown, only hide it. Otherwise the
 /// usual decision, because without an icon nothing would lead back to Celata.
 pub fn on_close(keep_running: bool, presence: TrayPresence, decision: CloseDecision) -> CloseOutcome {
-    if keep_running && presence == TrayPresence::Shown {
+    if keep_running && can_hide(presence) {
         return CloseOutcome::Hide;
     }
     match decision {
@@ -43,13 +49,14 @@ pub fn on_close(keep_running: bool, presence: TrayPresence, decision: CloseDecis
 pub enum StartMode {
     /// Show the window at once.
     Window,
-    /// Started at login with "Keep running after closing": no window as long as the icon appears within `wait`.
+    /// Started at login: no window as long as the icon appears within `wait`.
     TrayOnly { wait: Duration },
 }
 
-/// Only a start at login (`--autostart`) with "Keep running after closing" starts without the window.
-pub fn start_mode(autostart: bool, keep_running: bool) -> StartMode {
-    if autostart && keep_running {
+/// A start at login (`--autostart`) starts without the window, as if "Hide to system tray" had been pressed; what
+/// closing the window does later is up to "Keep running after closing". Every other start shows the window.
+pub fn start_mode(autostart: bool) -> StartMode {
+    if autostart {
         StartMode::TrayOnly { wait: TRAY_WAIT }
     } else {
         StartMode::Window
@@ -66,11 +73,12 @@ pub fn should_restore(hidden: bool, absent_since: Option<Instant>, now: Instant)
 mod tests {
     use super::*;
     use crate::i18n::Key;
+    use crate::state::CloseAction;
 
     fn dialog() -> CloseDialog {
         CloseDialog {
             text: Key::CloseConnectedText,
-            offers_disconnect: true,
+            primary: Some(CloseAction::Disconnect),
             keep_label: Key::CloseKeepConnected,
             command: None,
         }
@@ -107,12 +115,18 @@ mod tests {
     }
 
     #[test]
-    fn start_ohne_fenster_nur_bei_anmeldung_mit_hintergrundbetrieb() {
-        assert_eq!(start_mode(false, false), StartMode::Window);
-        assert_eq!(start_mode(false, true), StartMode::Window);
-        assert_eq!(start_mode(true, false), StartMode::Window);
+    fn verbergen_nur_mit_sichtbarem_symbol() {
+        assert!(can_hide(TrayPresence::Shown));
+        for presence in [TrayPresence::Unknown, TrayPresence::Absent, TrayPresence::WatcherOnly] {
+            assert!(!can_hide(presence), "{presence:?}");
+        }
+    }
+
+    #[test]
+    fn start_bei_der_anmeldung_immer_ohne_fenster() {
+        assert_eq!(start_mode(false), StartMode::Window);
         assert_eq!(
-            start_mode(true, true),
+            start_mode(true),
             StartMode::TrayOnly {
                 wait: Duration::from_secs(30)
             }

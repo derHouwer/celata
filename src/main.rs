@@ -27,6 +27,7 @@ use celata::daemon::{Client, Flow, Observation};
 use celata::desktop;
 use celata::donation;
 use celata::favorites;
+use celata::front;
 use celata::i18n::{self, Key, Language, Phrase};
 use celata::instance::{self, Claim};
 use celata::look::{self, ConnectWish, MainButton, MenuAction, MenuDecision, StateColor};
@@ -39,8 +40,9 @@ use celata::settings::{
     PendingChange, Settings,
 };
 use celata::state::{
-    self, CloseDecision, CloseDialog, DisconnectStart, DisplayState, Monitor, ROUTE_HINT, ReapplyGate, Start,
-    StartButton, StatusView, UNBLOCK_WARNING, reapply_notice, run_connect, run_disconnect, run_route, run_unblock,
+    self, CloseAction, CloseDecision, CloseDialog, DisconnectStart, DisplayState, Monitor, ROUTE_HINT, ReapplyGate,
+    Start, StartButton, StatusView, UNBLOCK_WARNING, UnblockEnd, reapply_notice, run_connect, run_disconnect,
+    run_route, run_unblock,
 };
 use celata::streaming::{self, Check};
 use celata::switch::{self, SwitchResult, Target};
@@ -266,6 +268,27 @@ fn register_desktop() {
     }
 }
 
+/// Text without a font family uses the sans-serif font of the system, as with Slint up to 1.18. Since 1.19 Slint
+/// asks for the family "system-ui" first, which can resolve to another font and thereby change the look and the
+/// height of every text. Must run before `MainWindow::new()`: Slint takes a font collection only before it has a
+/// platform, and it remembers the line height of the first font it finds.
+fn use_sans_serif_font() {
+    use slint::fontique_012::fontique::{Collection, CollectionOptions, GenericFamily};
+    let mut collection = Collection::new(CollectionOptions {
+        shared: true,
+        system_fonts: true,
+    });
+    let sans: Vec<_> = collection.generic_families(GenericFamily::SansSerif).collect();
+    if sans.is_empty() {
+        return;
+    }
+    // The former families of "system-ui" stay behind it, for characters the sans-serif fonts lack.
+    let system: Vec<_> = collection.generic_families(GenericFamily::SystemUi).collect();
+    collection.set_generic_families(GenericFamily::SystemUi, sans.into_iter().chain(system));
+    // Fails only if Slint already has a platform; the font then stays as Slint chooses it.
+    let _ = slint::fontique_012::set_shared_collection(collection);
+}
+
 thread_local! {
     /// Icon in the system tray. Created only once the system tray is there (Slint tries to register an icon
     /// only once); `None` before that or without a system tray. Only used in the window thread.
@@ -315,6 +338,9 @@ thread_local! {
     /// The answer owed to the last choice in the menu: its message also goes out as a notification, because
     /// the window may not be in front.
     static MENU_FEEDBACK: RefCell<notify::MenuFeedback> = RefCell::default();
+    /// The start of the service that is running was asked for in the menu: a question that follows it must bring
+    /// the window to the front.
+    static MENU_START: Cell<bool> = const { Cell::new(false) };
     /// One protection against double clicks for the links of "About Celata" and the hint about a new version.
     static LINK_DEBOUNCE: RefCell<donation::Debounce> = RefCell::default();
 }
@@ -455,20 +481,21 @@ fn menu_choice(shared: &Shared, action: &MenuAction) {
     let kill_switch = lock(&shared.settings).current.kill_switch;
     let confirm_open = SHOWN.with(|shown| shown.borrow().confirm.is_some());
     let selected = window.get_selected_host();
-    let (decision, notice_count) = {
+    let (decision, notice_count, was_open) = {
         let monitor = lock(&shared.monitor);
         let view = monitor.view();
+        let was_open = confirm_open || window.get_dialog_open() || view.unblock_asked;
         let decision = look::menu_decision(
             action,
             &look::MenuState {
                 display: monitor.display(),
                 view: &view,
-                dialog_open: confirm_open || window.get_dialog_open() || view.unblock_asked,
+                dialog_open: was_open,
                 selected: &selected,
                 kill_switch,
             },
         );
-        (decision, monitor.notice_count())
+        (decision, monitor.notice_count(), was_open)
     };
     // Choices that start something at the service, or may answer with a message, owe that answer.
     if matches!(
@@ -488,6 +515,7 @@ fn menu_choice(shared: &Shared, action: &MenuAction) {
             start_connect(shared, host);
         }
         MenuDecision::StartThenConnect { target } => {
+            MENU_START.set(true);
             choose_location(&window, shared, &target);
             start_service_then_connect(shared, target);
         }
@@ -511,6 +539,18 @@ fn menu_choice(shared: &Shared, action: &MenuAction) {
         }
         MenuDecision::Quit => quit_from_menu(shared),
     }
+    // Whatever was chosen: a question it opened must be seen.
+    if !was_open && question_open(shared, &window) {
+        bring_window_back(shared);
+    }
+}
+
+/// A question is open in the window: before applying or connecting, on closing, or before unblocking.
+fn question_open(shared: &Shared, window: &MainWindow) -> bool {
+    let confirm_open = SHOWN.with(|shown| shown.borrow().confirm.is_some());
+    // A statement of its own, so that the lock is released before the caller goes on.
+    let unblock_asked = lock(&shared.monitor).view().unblock_asked;
+    confirm_open || window.get_dialog_open() || unblock_asked
 }
 
 /// A location chosen in the menu becomes the selection of the window, as after a click in the list: the card
@@ -577,6 +617,7 @@ fn on_presence(shared: &Shared, presence: TrayPresence) {
     }
     if let Some(window) = shared.window.upgrade() {
         window.set_tray_shown(presence == TrayPresence::Shown);
+        window.set_tray_present(presence == TrayPresence::Shown);
     }
     if presence.tray_available()
         && TRAY.with(|tray| tray.borrow().is_none())
@@ -735,6 +776,7 @@ fn main() -> ExitCode {
         Claim::Owner(connection) => Some(connection),
         Claim::NoBus => None,
     };
+    use_sans_serif_font();
     // Without a graphical session (neither Wayland nor X11 reachable) there is no window: a clear message
     // in the stored language instead of only the technical cause.
     let window = match MainWindow::new() {
@@ -877,6 +919,13 @@ fn main() -> ExitCode {
     let unblock = shared.clone();
     window.on_unblock_confirm(move || start_unblock(&unblock));
 
+    // The button in the header: the window must not go while it is still handling that click.
+    let hide = shared.clone();
+    window.on_hide_to_tray(move || {
+        let hide = hide.clone();
+        let _ = slint::invoke_from_event_loop(move || hide_to_tray(&hide));
+    });
+
     // Closing: immediately or only after a question, depending on the state.
     let close = shared.clone();
     window.window().on_close_requested(move || {
@@ -884,7 +933,9 @@ fn main() -> ExitCode {
         let decision = lock(&close.monitor).close_decision();
         if background::on_close(keep_running, PRESENCE.get(), decision) == CloseOutcome::Hide {
             // Only the window goes; Celata, the connection and the icon stay. Nothing goes to the service.
-            WINDOW_HIDDEN.set(true);
+            if let Some(window) = close.window.upgrade() {
+                mark_hidden(&window);
+            }
             return CloseRequestResponse::HideWindow;
         }
         let response = request_close(&close);
@@ -907,7 +958,15 @@ fn main() -> ExitCode {
             close_app(&close_disconnect);
         }
     });
-    // "Stay connected and close" does not call the service.
+    let close_unblock = shared.clone();
+    window.on_close_unblock(move || {
+        let Some(window) = close_unblock.window.upgrade() else {
+            return;
+        };
+        window.set_dialog_open(false);
+        start_close_unblock(&close_unblock);
+    });
+    // "Stay connected and close" and "Keep blocked and close" do not call the service.
     let close_keep = shared.clone();
     window.on_close_keep(move || close_app(&close_keep));
 
@@ -922,9 +981,8 @@ fn main() -> ExitCode {
     start_presence(&shared);
 
     // The event loop runs until `close_app`: the window may be hidden while Celata keeps running. Started at
-    // login with "Keep running after closing", the window appears only if the icon does not within 30 seconds.
-    let keep_running = lock(&shared.settings).app.keep_running;
-    let shown = match background::start_mode(autostart, keep_running) {
+    // login, the window appears only if the icon does not within 30 seconds.
+    let shown = match background::start_mode(autostart) {
         StartMode::Window => window.show(),
         StartMode::TrayOnly { wait } => {
             WINDOW_HIDDEN.set(true);
@@ -932,10 +990,14 @@ fn main() -> ExitCode {
             Ok(())
         }
     };
+    if !WINDOW_HIDDEN.get() {
+        FRONT.with_borrow_mut(|front| front.shown(Instant::now()));
+    }
     let restore_timer = slint::Timer::default();
     let restore = shared.clone();
     restore_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
         check_window_reachable(&restore);
+        observe_window(&restore);
         check_update(&restore);
     });
     let result = shown.and_then(|()| slint::run_event_loop_until_quit());
@@ -1078,6 +1140,8 @@ fn start_observer(shared: &Shared) {
 /// an answering service as before, with an unreachable one Celata starts the service first and connects after
 /// its first answer.
 fn connect_or_start(shared: &Shared, target: &str) {
+    // A wish from the window replaces one from the menu.
+    MENU_START.set(false);
     let wish = {
         let monitor = lock(&shared.monitor);
         look::connect_wish(monitor.display(), &monitor.view(), target)
@@ -1110,7 +1174,14 @@ fn start_service_then_connect(shared: &Shared, target: String) {
 fn connect_after_start(shared: &Shared, monitor: &mut Monitor) {
     if let Some(target) = monitor.take_connect_after_start() {
         let shared = shared.clone();
-        let _ = slint::invoke_from_event_loop(move || start_connect(&shared, target));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = shared.window.upgrade() else { return };
+            let was_open = question_open(&shared, &window);
+            start_connect(&shared, target);
+            if MENU_START.replace(false) && !was_open && question_open(&shared, &window) {
+                bring_window_back(&shared);
+            }
+        });
     }
 }
 
@@ -1523,13 +1594,50 @@ fn start_unblock(shared: &Shared) {
             return;
         }
     }
+    spawn_unblock(shared);
+}
+
+/// "Unblock internet" in the question on closing: lifts the block and ends Celata after success.
+fn start_close_unblock(shared: &Shared) {
+    let started = {
+        let mut monitor = lock(&shared.monitor);
+        let started = monitor.begin_close_unblock();
+        let _ = push(shared, &monitor);
+        started
+    };
+    if started {
+        spawn_unblock(shared);
+        return;
+    }
+    // If the state changed while the question was open (for example because the service was stopped), there is
+    // nothing to lift from here: then decide anew as with normal closing.
+    if request_close(shared) == CloseRequestResponse::HideWindow {
+        close_app(shared);
+    }
+}
+
+/// Thread "unblock": `/destroy`, then what the monitor says about the end.
+fn spawn_unblock(shared: &Shared) {
     let shared = shared.clone();
     spawn("unblock", move || {
         let result = run_unblock(&shared.client);
-        {
+        let end = {
             let mut monitor = lock(&shared.monitor);
-            monitor.finish_unblock(&result);
+            let end = monitor.finish_unblock(&result);
             let _ = push(&shared, &monitor);
+            end
+        };
+        match end {
+            UnblockEnd::Close => {
+                let shared = shared.clone();
+                let _ = slint::invoke_from_event_loop(move || close_app(&shared));
+                return;
+            }
+            UnblockEnd::ShowWindow => {
+                let shared = shared.clone();
+                let _ = slint::invoke_from_event_loop(move || bring_message_back(&shared));
+            }
+            UnblockEnd::Nothing => {}
         }
         refresh(&shared);
     });
@@ -1539,6 +1647,8 @@ fn start_unblock(shared: &Shared) {
 /// closing goes through here, because a visible tray icon would otherwise keep the event loop running and
 /// Celata would go on invisibly.
 fn close_app(shared: &Shared) {
+    // A check that is still due must not show the window again.
+    FRONT.with_borrow_mut(front::Front::hidden);
     if let Some(window) = shared.window.upgrade() {
         let _ = window.hide();
     }
@@ -1548,17 +1658,104 @@ fn close_app(shared: &Shared) {
     let _ = slint::quit_event_loop();
 }
 
-/// Click on the icon in the system tray: shows the window again and restores it if it is minimised.
-/// Nothing else; the icon never connects, disconnects or blocks.
+/// Brings the window to the front: after a click on the icon in the system tray, a choice in its menu, a second
+/// start or a message. A hidden window is shown. A window that is covered or minimised is hidden and shown
+/// anew, because under Wayland a program cannot raise or focus its window in any other ordinary way; page, scroll
+/// positions and open dialogs stay, only the window of the desktop is new. A window in front stays untouched.
+/// Nothing else happens: nothing goes to the service, nothing is stored.
 fn bring_window_back(shared: &Shared) {
-    WINDOW_HIDDEN.set(false);
     START_DEADLINE.set(None);
-    if let Some(window) = shared.window.upgrade() {
-        let _ = window.show();
-        window.window().set_minimized(false);
-        // After a start without the window, Slint draws the first picture of the newly created window only with the
-        // next event (a mouse movement, for example); until then the desktop shows nothing. Ask for it at once.
-        window.window().request_redraw();
+    let Some(window) = shared.window.upgrade() else { return };
+    let visible = !WINDOW_HIDDEN.get() && window.window().is_visible();
+    let focused = window_focused(&window);
+    let step = FRONT.with_borrow_mut(|front| front.request(visible, focused, Instant::now()));
+    match step {
+        front::Step::Show => show_window(shared),
+        front::Step::Recheck(check) => {
+            let shared = shared.clone();
+            slint::Timer::single_shot(front::RECHECK_AFTER, move || recheck_front(&shared, check));
+        }
+        front::Step::Nothing => {}
+    }
+}
+
+/// The second look at a window that had no focus: still without it, the window is shown anew.
+fn recheck_front(shared: &Shared, check: u64) {
+    let Some(window) = shared.window.upgrade() else { return };
+    let visible = !WINDOW_HIDDEN.get() && window.window().is_visible();
+    let focused = window_focused(&window);
+    if FRONT.with_borrow_mut(|front| front.recheck(check, visible, focused)) {
+        mark_hidden(&window);
+        let _ = window.hide();
+        show_window(shared);
+    }
+}
+
+/// Remembers size and maximised state of a window that is about to be hidden, and notes that it is hidden. Call
+/// it before the window goes.
+fn mark_hidden(window: &MainWindow) {
+    let mut geometry = GEOMETRY.get();
+    geometry.before_hide(window_maximized(window), window_size(window));
+    GEOMETRY.set(geometry);
+    WINDOW_HIDDEN.set(true);
+    FRONT.with_borrow_mut(front::Front::hidden);
+}
+
+/// The only way to show the window after the start. A window that filled the screen fills it again, and leaving
+/// that state leads back to the former size.
+fn show_window(shared: &Shared) {
+    let Some(window) = shared.window.upgrade() else { return };
+    let restore = GEOMETRY.get().restore();
+    if let Some((width, height)) = restore.size {
+        window.window().set_size(slint::LogicalSize::new(width, height));
+    }
+    WINDOW_HIDDEN.set(false);
+    let _ = window.show();
+    // The window went while the pointer may have been on one of its controls, which never learnt that it left. A
+    // window shown anew has no pointer until the desktop reports one.
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::PointerExited);
+    window.window().set_minimized(false);
+    // After a start without the window, Slint draws the first picture of the newly created window only with the
+    // next event (a mouse movement, for example); until then the desktop shows nothing. Ask for it at once.
+    window.window().request_redraw();
+    FRONT.with_borrow_mut(|front| front.shown(Instant::now()));
+    if restore.maximize {
+        let window = window.as_weak();
+        // The window of the desktop exists only after a turn of the event loop; maximise it then.
+        let _ = slint::spawn_local(async move {
+            use slint::winit_030::WinitWindowAccessor;
+            let Some(window) = window.upgrade() else { return };
+            if let Ok(desktop_window) = window.window().winit_window().await {
+                desktop_window.set_maximized(true);
+            }
+        });
+    }
+}
+
+/// "Hide to system tray": only the window goes, and with it the entry in the task bar. Connection, block, open
+/// questions and settings stay, and nothing goes to the service. Only while the icon is shown, which leads back;
+/// should it vanish, the window comes back by itself (`check_window_reachable`).
+fn hide_to_tray(shared: &Shared) {
+    if !background::can_hide(PRESENCE.get()) {
+        return;
+    }
+    let Some(window) = shared.window.upgrade() else { return };
+    mark_hidden(&window);
+    START_DEADLINE.set(None);
+    let _ = window.hide();
+}
+
+/// Keeps the normal size of a visible window, for showing it again after it was hidden maximised.
+fn observe_window(shared: &Shared) {
+    if let Some(window) = shared.window.upgrade()
+        && !WINDOW_HIDDEN.get()
+        && window.window().is_visible()
+    {
+        let mut geometry = GEOMETRY.get();
+        geometry.observe(window_maximized(&window), window_size(&window));
+        GEOMETRY.set(geometry);
     }
 }
 
@@ -1581,6 +1778,10 @@ thread_local! {
     static ABSENT_SINCE: Cell<Option<Instant>> = Cell::new(Some(Instant::now()));
     /// For `Activate()` of a second start, which arrives before `main` could hand anything over otherwise.
     static ACTIVATE: RefCell<Option<Shared>> = const { RefCell::new(None) };
+    /// Bringing the window to the front. Never borrowed while the window is shown or hidden.
+    static FRONT: RefCell<front::Front> = RefCell::default();
+    /// Size and maximised state of the window across hiding.
+    static GEOMETRY: Cell<front::Geometry> = Cell::default();
 }
 
 /// Celata must never run on unreachable: a hidden window comes back when the icon is missing for 10 seconds,
@@ -1603,14 +1804,31 @@ fn check_window_reachable(shared: &Shared) {
 /// The window can be seen and has the focus. Without access to the winit window it counts as not in front, so
 /// that a notification rather appears once too often.
 fn window_in_front(window: &MainWindow) -> bool {
+    !WINDOW_HIDDEN.get() && window.window().is_visible() && !window.window().is_minimized() && window_focused(window)
+}
+
+/// The window has the focus; without access to the winit window it counts as not focused.
+fn window_focused(window: &MainWindow) -> bool {
     use slint::winit_030::WinitWindowAccessor;
-    !WINDOW_HIDDEN.get()
-        && window.window().is_visible()
-        && !window.window().is_minimized()
-        && window
-            .window()
-            .with_winit_window(slint::winit_030::winit::window::Window::has_focus)
-            == Some(true)
+    window
+        .window()
+        .with_winit_window(slint::winit_030::winit::window::Window::has_focus)
+        == Some(true)
+}
+
+/// The window fills the screen; without access to the winit window it counts as not maximised.
+fn window_maximized(window: &MainWindow) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+    window
+        .window()
+        .with_winit_window(slint::winit_030::winit::window::Window::is_maximized)
+        == Some(true)
+}
+
+/// Size of the window in logical pixels.
+fn window_size(window: &MainWindow) -> (f32, f32) {
+    let size = window.window().size().to_logical(window.window().scale_factor());
+    (size.width, size.height)
 }
 
 /// Decides on closing the window whether to ask.
@@ -1635,7 +1853,14 @@ fn show_close_dialog(window: &MainWindow) {
     SHOWN.with(|shown| {
         if let Some(dialog) = &shown.borrow().close {
             window.set_dialog_text(tk(dialog.text));
-            window.set_dialog_offers_disconnect(dialog.offers_disconnect);
+            window.set_dialog_primary(
+                match dialog.primary {
+                    Some(CloseAction::Disconnect) => "disconnect",
+                    Some(CloseAction::Unblock) => "unblock",
+                    None => "none",
+                }
+                .into(),
+            );
             window.set_dialog_keep_label(tk(dialog.keep_label));
             window.set_dialog_command(dialog.command.unwrap_or_default().into());
         }

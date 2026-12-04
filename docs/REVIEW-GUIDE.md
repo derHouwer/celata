@@ -80,7 +80,7 @@ Celata itself runs nothing as root. These files do, at installation time or as p
 
 ## Building and checking
 
-You need Rust 1.92 or newer, the development files of fontconfig, `cargo-audit` and `cargo-deny`.
+You need Rust 1.95 or newer, the development files of fontconfig, `cargo-audit` and `cargo-deny`.
 
 ```bash
 cargo test
@@ -99,7 +99,7 @@ switch can block your connection.
 
 ## What the author's own review found
 
-The review of version 0.8.1 is described first, the review of the changes in version 0.9.0 after it.
+The review of version 0.8.1 is described first, the reviews of the changes in versions 0.9.0 and 0.9.1 after it.
 
 All hand-written code of version 0.8.1 was reviewed file by file from three angles: clean code, outdated
 elements, and security. The review was done by the author with automated tools and an AI assistant.
@@ -172,6 +172,18 @@ through the control socket anyway; and the rule for polkit applies only to calls
 The exceptions for the tools (`cargo audit`, `cargo deny`) were checked again: all are notices about crates that
 are no longer maintained, none reports a vulnerability. `zvariant`, `zbus_names` and `zvariant_derive` also come in
 through `zbus` 5, which Celata uses for the session and the system bus; only `zbus` 6 replaces them.
+
+### The review of version 0.9.1
+
+The changes since 0.9.0 were reviewed for security, again with automated tools and an AI assistant: the question
+on closing while the internet is blocked, which can lift the block (`src/state.rs`, `src/main.rs`,
+`ui/main.slint`); showing, hiding and raising the window (`src/front.rs`, `src/main.rs`, `src/background.rs`); and
+the update to Slint 1.19.1 with the third-party libraries that came or left with it (`Cargo.lock`).
+
+Result: no finding. The block is lifted only by the explicit answer "Unblock internet", which Celata checks
+against the state at that moment, and Celata ends only if lifting succeeds. The button hides the window only while
+the icon in the system tray is there. The new crates come from crates.io through Slint. The exceptions for
+`cargo audit` and `cargo deny` were checked again: unchanged, none reports a vulnerability.
 
 ## How to report findings
 

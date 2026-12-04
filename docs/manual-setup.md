@@ -31,7 +31,7 @@ name.
 
 ## 1. Build Celata
 
-You need Rust 1.92 or newer and the development files of fontconfig (`libfontconfig-dev` on Debian and
+You need Rust 1.95 or newer and the development files of fontconfig (`libfontconfig-dev` on Debian and
 Ubuntu, `fontconfig-devel` on Fedora, `fontconfig` on Arch Linux).
 
 To run, Celata needs the libraries of your graphical session (Wayland, xkbcommon and EGL; any desktop has

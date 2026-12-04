@@ -666,7 +666,7 @@ fn version_is_the_same_everywhere() {
 }
 
 /// The documentation every reader of the repository sees. All of it is English.
-const DOCUMENTS: [&str; 17] = [
+const DOCUMENTS: [&str; 22] = [
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
@@ -678,6 +678,11 @@ const DOCUMENTS: [&str; 17] = [
     ".github/ISSUE_TEMPLATE/feature_request.yml",
     ".github/ISSUE_TEMPLATE/config.yml",
     "docs/dns-leak.md",
+    "docs/known-limitations.md",
+    "docs/status.md",
+    "docs/troubleshooting.md",
+    "docs/updating.md",
+    "docs/usage.md",
     "docs/MAINTAINING.md",
     "docs/manual-setup.md",
     "docs/packaging.md",
@@ -700,28 +705,50 @@ fn documentation_is_complete() {
         assert!(!read(file).trim().is_empty(), "{file} is empty");
     }
     let readme = read("README.md");
-    for heading in [
-        "## Status",
-        "## Internet blocked? Emergency exit",
-        "## Features",
-        "## Requirements",
-        "## Tested on",
-        "## Install",
-        "## Set up after installing",
-        "## First steps",
-        "## DNS leaks",
-        "## Known limitations",
-        "## Updating and uninstalling",
-        "## Troubleshooting",
-        "## Building from source",
-        "## Security",
-        "## Feedback",
-        "## License and credits",
-        "## Support",
+    for (file, headings) in [
+        (
+            "README.md",
+            &[
+                "## Internet blocked? Emergency exit",
+                "## Features",
+                "## Requirements",
+                "## Install",
+                "## Set up after installing",
+                "## First steps",
+                "## Documentation",
+                "## Updating and uninstalling",
+                "## Security",
+                "## Feedback",
+                "## License and credits",
+                "## Support",
+            ][..],
+        ),
+        ("docs/status.md", &["## Status", "## Tested on"][..]),
+        ("docs/usage.md", &["## Features", "## DNS leaks"][..]),
+        ("docs/known-limitations.md", &["# Known limitations"][..]),
+        (
+            "docs/updating.md",
+            &["## Updating", "## Uninstalling", "## Updating from 0.8.1"][..],
+        ),
+        ("docs/troubleshooting.md", &["# Troubleshooting"][..]),
+        ("docs/manual-setup.md", &["## 1. Build Celata"][..]),
     ] {
+        let content = read(file);
+        for heading in headings {
+            assert!(
+                content.lines().any(|line| line == *heading),
+                "{file} lacks the heading {heading:?}"
+            );
+        }
+    }
+    // Every page of the documentation that left the README is reachable from it.
+    for file in DOCUMENTS.iter().filter(|file| file.starts_with("docs/")) {
+        if ["docs/MAINTAINING.md", "docs/REVIEW-GUIDE.md"].contains(file) {
+            continue;
+        }
         assert!(
-            readme.lines().any(|line| line == heading),
-            "README.md lacks the heading {heading:?}"
+            readme.contains(&format!("]({file}")),
+            "README.md does not link to {file}"
         );
     }
     // The way out of a blocked connection stands before the installation, so that it has been read in time.
@@ -794,11 +821,21 @@ fn donation_link_appears_once_at_the_end_of_the_readme() {
 fn documentation_matches_the_program() {
     use celata::state::{EXPECTED_VERSION, GROUP_COMMAND, RESTART_COMMAND, SERVICE_UNIT, START_COMMAND, STOP_COMMAND};
     let readme = read("README.md");
-    for command in [START_COMMAND, RESTART_COMMAND, STOP_COMMAND, GROUP_COMMAND] {
-        assert!(
-            readme.contains(command),
-            "README.md must show the command exactly as Celata does: {command}"
-        );
+    let troubleshooting = read("docs/troubleshooting.md");
+    for (file, content, commands) in [
+        ("README.md", &readme, [STOP_COMMAND, GROUP_COMMAND]),
+        (
+            "docs/troubleshooting.md",
+            &troubleshooting,
+            [START_COMMAND, RESTART_COMMAND],
+        ),
+    ] {
+        for command in commands {
+            assert!(
+                content.contains(command),
+                "{file} must show the command exactly as Celata does: {command}"
+            );
+        }
     }
     let setup = read("docs/manual-setup.md");
     for command in [START_COMMAND, STOP_COMMAND, GROUP_COMMAND] {
@@ -821,11 +858,11 @@ fn documentation_matches_the_program() {
             "README.md must name the package file {package}"
         );
     }
-    assert!(readme.contains(&format!("Version {version}")));
+    assert!(read("docs/status.md").contains(&format!("Version {version}")));
 
     let rust =
         toml_string(&toml_table(&read("Cargo.toml"), "workspace.package"), "rust-version").expect("rust-version");
-    for file in ["README.md", "docs/manual-setup.md"] {
+    for file in ["docs/manual-setup.md", "docs/REVIEW-GUIDE.md"] {
         assert!(
             read(file).contains(&format!("Rust {rust} or newer")),
             "{file} must name Rust {rust} as the minimum"
@@ -853,32 +890,71 @@ fn section(content: &str, heading: &str) -> String {
         .join("\n")
 }
 
-/// Readers of version 0.8.1 find out in the README how to update, what they get and what they lose on the way back.
+/// Readers of version 0.8.1 find out how to update, what they get and what they lose on the way back.
 #[test]
 fn documentation_covers_the_update_from_the_first_release() {
-    let readme = read("README.md");
-    let updating = section(&readme, "## Updating and uninstalling");
+    let updating = read("docs/updating.md");
     assert!(
-        updating.lines().any(|line| line == "### Updating from 0.8.1"),
-        "README.md: the section \"Updating and uninstalling\" lacks the heading \"Updating from 0.8.1\""
+        updating.lines().any(|line| line == "## Updating from 0.8.1"),
+        "docs/updating.md lacks the heading \"Updating from 0.8.1\""
+    );
+    // The changelog of version 0.9.0 links to this anchor of the README.
+    assert!(
+        section(&read("README.md"), "## Updating and uninstalling")
+            .contains("### Updating from 0.8.1\n\nSee [Updating from 0.8.1](docs/updating.md#updating-from-081)"),
+        "README.md: the way to \"Updating from 0.8.1\" is missing"
     );
     // The one step of a setup by hand is the command Celata itself shows, word for word.
     let rule_command = celata::unit::rule_command(None);
-    for file in ["README.md", "docs/manual-setup.md"] {
+    for file in ["docs/updating.md", "docs/manual-setup.md"] {
         assert!(
             read(file).contains(&rule_command),
             "{file} must show the command for the rule of polkit exactly as Celata does: {rule_command}"
         );
     }
-    let limitations = section(&readme, "## Known limitations");
+    let limitations = read("docs/known-limitations.md");
     assert!(
         limitations.contains("0.8.1") && limitations.contains("favorite"),
-        "README.md, Known limitations: going back to 0.8.1 loses favorite locations and new switches"
+        "docs/known-limitations.md: going back to 0.8.1 loses favorite locations and new switches"
     );
+    let usage = read("docs/usage.md");
     assert!(
-        readme.contains("Check for new versions") && readme.contains("api.github.com"),
-        "README.md must name the check for new versions and the one address it asks"
+        usage.contains("Check for new versions") && usage.contains("api.github.com"),
+        "docs/usage.md must name the check for new versions and the one address it asks"
     );
+}
+
+/// README and release notes stay short: the README has at most 200 lines, the newest entry of the changelog at
+/// most 50, and both say so.
+#[test]
+fn readme_and_release_notes_stay_short() {
+    let readme = read("README.md");
+    let lines = readme.lines().count();
+    assert!(
+        lines <= 200,
+        "README.md has {lines} lines, at most 200: move details to docs/"
+    );
+    let changelog = read("CHANGELOG.md");
+    let newest = changelog
+        .lines()
+        .skip_while(|line| !line.starts_with("## [") || line.starts_with("## [Unreleased]"))
+        .enumerate()
+        .take_while(|(number, line)| *number == 0 || !line.starts_with("## ["))
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lines = newest.trim_end().lines().count();
+    assert!(
+        (2..=50).contains(&lines),
+        "CHANGELOG.md: the newest entry has {lines} lines, at most 50"
+    );
+    for (file, content) in [("README.md", &readme), ("CHANGELOG.md", &changelog)] {
+        let flat = content.replace("\n> ", " ");
+        assert!(
+            flat.contains("**Documentation rule:** The README and the release notes stay short."),
+            "{file} lacks the documentation rule"
+        );
+    }
 }
 
 /// The changelog of version 0.9.0 names every change a user of 0.8.1 notices; one keyword for each.
@@ -971,10 +1047,8 @@ fn the_documentation_names_the_setup_script_and_a_working_drop_in() {
             );
         }
     }
-    assert!(readme.contains("ReadWritePaths=/opt/hide.me /etc -/run/systemd/resolve"));
-    let tested = readme.find("## Tested on").unwrap();
-    let install = readme.find("## Install").unwrap();
-    let tested_part = &readme[tested..install];
+    assert!(read("docs/troubleshooting.md").contains("ReadWritePaths=/opt/hide.me /etc -/run/systemd/resolve"));
+    let tested_part = section(&read("docs/status.md"), "## Tested on");
     assert!(
         tested_part.contains("| Linux Mint 22 |") && tested_part.contains("Pop!_OS"),
         "Mint and the sentence on derivatives"

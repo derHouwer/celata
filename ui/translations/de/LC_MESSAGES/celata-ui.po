@@ -191,6 +191,9 @@ msgstr "kostenlos"
 msgid "Free only"
 msgstr "Nur kostenlose"
 
+msgid "Hide to system tray"
+msgstr "In den Systemabschnitt verbergen"
+
 msgid "High risk"
 msgstr "Hohes Risiko"
 

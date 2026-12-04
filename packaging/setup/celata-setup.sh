@@ -24,7 +24,7 @@ IFS=$'\n\t'
 
 # --- Constants ---------------------------------------------------------------------------------------------
 
-CELATA_VERSION=0.9.0
+CELATA_VERSION=0.9.1
 CELATA_PKGREL=1
 # SHA-256 of packaging/polkit/49-celata.rules; a rule installed by hand is compared with it.
 CELATA_RULE_SHA256=00986ebe87c4fb5466c48bf023abcbbc826161a73c65d26794c093496539d60f

@@ -329,17 +329,27 @@ pub fn run_disconnect(client: &Client) -> Result<(), Error> {
     client.destroy().map(|_| ())
 }
 
-/// Lifts the block, with `/destroy` as well. [`Monitor::confirm_unblock`] must have agreed before.
+/// Lifts the block, with `/destroy` as well. [`Monitor::confirm_unblock`] or [`Monitor::begin_close_unblock`]
+/// must have agreed before.
 pub fn run_unblock(client: &Client) -> Result<(), Error> {
     run_disconnect(client)
+}
+
+/// What the first button of the question on closing does before Celata ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// "Disconnect and close".
+    Disconnect,
+    /// "Unblock internet": lifts the block, and Celata ends after success.
+    Unblock,
 }
 
 /// Content of the question asked when the window is closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseDialog {
     pub text: Key,
-    /// Offer "Disconnect and close".
-    pub offers_disconnect: bool,
+    /// Offer to disconnect or to lift the block first; `None` if neither is possible.
+    pub primary: Option<CloseAction>,
     /// Label for "close without changing anything".
     pub keep_label: Key,
     /// Emergency exit, if the block cannot be lifted from within Celata.
@@ -355,35 +365,38 @@ pub enum CloseDecision {
     Ask(CloseDialog),
 }
 
-/// Decides whether to ask on closing: while connected or connecting, and as a notice beforehand while the
-/// internet is blocked. In the disconnected state the window closes at once.
+/// Decides whether to ask on closing: while connected or connecting, and while the internet is blocked, whether
+/// to lift the block. In the disconnected state the window closes at once.
 pub fn close_decision(display: Option<&DisplayState>) -> CloseDecision {
-    let dialog = |text, offers_disconnect, keep_label, command| {
+    let dialog = |text, primary, keep_label, command| {
         CloseDecision::Ask(CloseDialog {
             text,
-            offers_disconnect,
+            primary,
             keep_label,
             command,
         })
     };
+    let disconnect = Some(CloseAction::Disconnect);
     match display {
-        Some(DisplayState::Connected { .. }) => dialog(Key::CloseConnectedText, true, Key::CloseKeepConnected, None),
+        Some(DisplayState::Connected { .. }) => {
+            dialog(Key::CloseConnectedText, disconnect, Key::CloseKeepConnected, None)
+        }
         // A switch asks like a connection attempt.
         Some(
             DisplayState::Connecting
             | DisplayState::Disconnecting
             | DisplayState::Switching { .. }
             | DisplayState::Reapplying { .. },
-        ) => dialog(Key::CloseBusyText, true, Key::CloseKeepConnected, None),
-        Some(DisplayState::ConnectingBlocked | DisplayState::Blocked) => {
-            dialog(Key::CloseBlockedText, true, Key::CloseKeepBlocked, None)
-        }
-        Some(DisplayState::ServiceUnreachableBlocked | DisplayState::ServiceStarting { blocked: true }) => dialog(
-            Key::CloseOfflineBlockedText,
-            false,
-            Key::CloseAnyway,
-            Some(STOP_COMMAND),
+        ) => dialog(Key::CloseBusyText, disconnect, Key::CloseKeepConnected, None),
+        Some(DisplayState::ConnectingBlocked | DisplayState::Blocked) => dialog(
+            Key::CloseBlockedText,
+            Some(CloseAction::Unblock),
+            Key::CloseKeepBlocked,
+            None,
         ),
+        Some(DisplayState::ServiceUnreachableBlocked | DisplayState::ServiceStarting { blocked: true }) => {
+            dialog(Key::CloseOfflineBlockedText, None, Key::CloseAnyway, Some(STOP_COMMAND))
+        }
         None
         | Some(
             DisplayState::NotConnected
@@ -542,8 +555,8 @@ enum Action {
     Connect { was_free: bool, target: String },
     /// Disconnecting; `closing` applies to "Disconnect and close".
     Disconnect { closing: bool },
-    /// Lifting the block after confirmation.
-    Unblock,
+    /// Lifting the block after confirmation; with `closing` Celata ends after success.
+    Unblock { closing: bool },
     /// "Block internet" without a connection.
     Route,
     /// Switch from `from` to `to`. `stop` is a wish from "Disconnect" (`false`) or "Disconnect and close"
@@ -611,6 +624,17 @@ pub enum DisconnectStart {
     Deferred,
     /// Not possible right now.
     No,
+}
+
+/// What follows the end of lifting the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnblockEnd {
+    /// Lifted from the question on closing: end Celata.
+    Close,
+    /// Lifting from the question on closing failed: bring the window to the front with the message.
+    ShowWindow,
+    /// Celata runs on as it is.
+    Nothing,
 }
 
 /// Warning before lifting the block.
@@ -955,7 +979,8 @@ impl Monitor {
     }
 
     /// Starts disconnecting. Without `closing` only from "Connected"; with `closing` ("Disconnect and close")
-    /// also during a connection attempt or a block. Returns [`DisconnectStart::No`] if it is not possible now.
+    /// whenever closing offers exactly that at this moment, also during a connection attempt, but not once only a
+    /// block is left. Returns [`DisconnectStart::No`] if it is not possible now.
     pub fn begin_disconnect(&mut self, closing: bool) -> DisconnectStart {
         // During a switch, its thread takes over the disconnect. "Disconnect and close" may still extend an
         // already requested "Disconnect" to closing.
@@ -977,7 +1002,7 @@ impl Monitor {
                 && matches!(
                     close_decision(self.display.as_ref()),
                     CloseDecision::Ask(CloseDialog {
-                        offers_disconnect: true,
+                        primary: Some(CloseAction::Disconnect),
                         ..
                     })
                 )
@@ -1011,19 +1036,41 @@ impl Monitor {
         self.unblock_asked = false;
         if confirmed {
             // Also replaces a connection attempt started from the blocked state; `/destroy` waits for its end.
-            self.action = Some(Action::Unblock);
+            self.action = Some(Action::Unblock { closing: false });
             self.notice = None;
             self.show(DisplayState::Disconnecting, None);
         }
         confirmed
     }
 
-    /// Ends lifting the block. If `/destroy` fails, Celata shows the emergency exit `systemctl stop`.
-    pub fn finish_unblock(&mut self, result: &Result<(), Error>) {
-        // If "Disconnect and close" took over, its result decides.
-        if self.action != Some(Action::Unblock) {
-            return;
+    /// "Unblock internet" in the question on closing. Returns `true` if `/destroy` should follow now: only if
+    /// closing still asks that question at this moment and the block can be lifted. Otherwise nothing changes,
+    /// and the caller decides anew as with normal closing.
+    pub fn begin_close_unblock(&mut self) -> bool {
+        let offered = matches!(
+            self.close_decision(),
+            CloseDecision::Ask(CloseDialog {
+                primary: Some(CloseAction::Unblock),
+                ..
+            })
+        );
+        if !offered || !self.view().can_unblock {
+            return false;
         }
+        self.unblock_asked = false;
+        // Also replaces a connection attempt started from the blocked state; `/destroy` waits for its end.
+        self.action = Some(Action::Unblock { closing: true });
+        self.notice = None;
+        self.show(DisplayState::Disconnecting, None);
+        true
+    }
+
+    /// Ends lifting the block. If `/destroy` fails, Celata shows the emergency exit `systemctl stop`.
+    pub fn finish_unblock(&mut self, result: &Result<(), Error>) -> UnblockEnd {
+        // If "Disconnect and close" took over, its result decides.
+        let Some(Action::Unblock { closing }) = self.action else {
+            return UnblockEnd::Nothing;
+        };
         self.action = None;
         self.notice = Some(match result {
             Ok(()) => Notice {
@@ -1036,6 +1083,11 @@ impl Monitor {
             },
         });
         self.count_notice();
+        match (closing, result) {
+            (false, _) => UnblockEnd::Nothing,
+            (true, Ok(())) => UnblockEnd::Close,
+            (true, Err(_)) => UnblockEnd::ShowWindow,
+        }
     }
 
     /// Ends disconnecting. Returns `true` if the window should close now. If "Disconnect and close" fails,
@@ -2706,7 +2758,7 @@ mod tests {
     fn nachfrage_bei_verbunden_und_wird_verbunden() {
         for (code, blocked) in [("connected", false), ("connecting", false), ("dns lookup", false)] {
             let dialog = asks(code, blocked);
-            assert!(dialog.offers_disconnect, "{code}");
+            assert_eq!(dialog.primary, Some(CloseAction::Disconnect), "{code}");
             assert_eq!(dialog.keep_label.de(), "Verbunden lassen und schließen");
         }
     }
@@ -2727,10 +2779,8 @@ mod tests {
     fn hinweis_bei_gesperrtem_internet() {
         for (code, blocked) in [("routed", true), ("connecting", true)] {
             let dialog = asks(code, blocked);
-            assert!(
-                dialog.text.de().contains("gesperrt") && dialog.offers_disconnect,
-                "{code}"
-            );
+            assert!(dialog.text.de().contains("gesperrt"), "{code}");
+            assert_eq!(dialog.primary, Some(CloseAction::Unblock), "{code}");
         }
         let mut unreachable = Monitor::new();
         unreachable.observe(Observation::Failed {
@@ -2740,7 +2790,7 @@ mod tests {
         let CloseDecision::Ask(dialog) = unreachable.close_decision() else {
             panic!()
         };
-        assert!(!dialog.offers_disconnect);
+        assert_eq!(dialog.primary, None);
         assert_eq!(dialog.command, Some(STOP_COMMAND));
     }
 
@@ -2781,6 +2831,173 @@ mod tests {
         });
         assert_eq!(monitor.begin_disconnect(true), DisconnectStart::No);
         assert_eq!(monitor_in("clean", false).begin_disconnect(true), DisconnectStart::No);
+    }
+
+    // --- The question on closing ---
+
+    #[test]
+    fn rueckfrage_je_zustand() {
+        use DisplayState as D;
+        let server = Some("nl.hideservers.net".to_owned());
+        let connected = (
+            Key::CloseConnectedText,
+            Some(CloseAction::Disconnect),
+            Key::CloseKeepConnected,
+            None,
+        );
+        let busy = (
+            Key::CloseBusyText,
+            Some(CloseAction::Disconnect),
+            Key::CloseKeepConnected,
+            None,
+        );
+        let blocked = (
+            Key::CloseBlockedText,
+            Some(CloseAction::Unblock),
+            Key::CloseKeepBlocked,
+            None,
+        );
+        let offline = (Key::CloseOfflineBlockedText, None, Key::CloseAnyway, Some(STOP_COMMAND));
+        let asking = [
+            (D::Connected { server: server.clone() }, connected),
+            (D::Connected { server: None }, connected),
+            (D::Connecting, busy),
+            (D::Disconnecting, busy),
+            (
+                D::Switching {
+                    target: "de.hideservers.net".to_owned(),
+                    back: false,
+                },
+                busy,
+            ),
+            (D::Reapplying { back: false }, busy),
+            (D::Blocked, blocked),
+            (D::ConnectingBlocked, blocked),
+            (D::ServiceUnreachableBlocked, offline),
+            (D::ServiceStarting { blocked: true }, offline),
+        ];
+        for (display, (text, primary, keep_label, command)) in asking {
+            assert_eq!(
+                close_decision(Some(&display)),
+                CloseDecision::Ask(CloseDialog {
+                    text,
+                    primary,
+                    keep_label,
+                    command
+                }),
+                "{display:?}"
+            );
+        }
+        for display in [
+            D::NotConnected,
+            D::ServiceUnreachable,
+            D::NoPermission,
+            D::ServiceStarting { blocked: false },
+        ] {
+            assert_eq!(close_decision(Some(&display)), CloseDecision::Close, "{display:?}");
+        }
+        assert_eq!(close_decision(None), CloseDecision::Close);
+    }
+
+    #[test]
+    fn aufheben_und_schliessen_nur_einmal() {
+        let mut monitor = monitor_in("routed", true);
+        assert!(monitor.begin_close_unblock());
+        assert_eq!(monitor.display(), Some(&DisplayState::Disconnecting));
+        assert!(!monitor.begin_close_unblock(), "kein zweites Aufheben");
+    }
+
+    #[test]
+    fn aufheben_und_schliessen_endet_nach_erfolg() {
+        let mut monitor = monitor_in("routed", true);
+        monitor.begin_close_unblock();
+        assert_eq!(monitor.finish_unblock(&Ok(())), UnblockEnd::Close);
+    }
+
+    #[test]
+    fn aufheben_und_schliessen_scheitert_celata_laeuft_weiter() {
+        let mut monitor = monitor_in("routed", true);
+        monitor.begin_close_unblock();
+        let before = monitor.notice_count();
+        assert_eq!(monitor.finish_unblock(&Err(Error::Busy)), UnblockEnd::ShowWindow);
+        assert!(monitor.notice_count() > before);
+        monitor.observe(observed("routed", None, true));
+        assert_eq!(monitor.display(), Some(&DisplayState::Blocked));
+        let notice = monitor.view().notice.unwrap();
+        assert_eq!(notice.command, Some(STOP_COMMAND));
+        assert!(notice.text.de().contains("nicht aufheben"));
+    }
+
+    #[test]
+    fn aufheben_und_schliessen_waehrend_eigenem_aufbau_aus_der_sperre() {
+        let mut monitor = monitor_in("routed", true);
+        monitor.begin_connect("nl.hideservers.net");
+        assert!(monitor.begin_close_unblock());
+        // The later end of the connection attempt overwrites nothing.
+        monitor.finish_connect(&ConnectResult::FailedBlocked(Error::Timeout));
+        assert_eq!(monitor.view().notice, None);
+        assert_eq!(monitor.finish_unblock(&Ok(())), UnblockEnd::Close);
+    }
+
+    #[test]
+    fn aufheben_und_schliessen_nach_geaendertem_zustand_tut_nichts() {
+        let unreachable = || {
+            let mut monitor = monitor_in("routed", true);
+            monitor.observe(Observation::Failed {
+                error: Error::NotRunning,
+                blocked: true,
+            });
+            monitor
+        };
+        for mut monitor in [
+            monitor_in("connected", false),
+            monitor_in("clean", false),
+            unreachable(),
+        ] {
+            let before = monitor.view();
+            assert!(!monitor.begin_close_unblock());
+            assert_eq!(monitor.view(), before);
+            assert_eq!(monitor.finish_unblock(&Ok(())), UnblockEnd::Nothing);
+        }
+    }
+
+    #[test]
+    fn aufheben_und_schliessen_schliesst_die_offene_warnung() {
+        let mut monitor = monitor_in("routed", true);
+        monitor.ask_unblock();
+        assert!(monitor.begin_close_unblock());
+        assert!(!monitor.view().unblock_asked);
+        assert!(!monitor.confirm_unblock(), "kein zweites /destroy");
+    }
+
+    #[test]
+    fn gewoehnliches_aufheben_beendet_celata_nicht() {
+        for result in [Ok(()), Err(Error::Busy)] {
+            let mut monitor = monitor_in("routed", true);
+            monitor.ask_unblock();
+            monitor.confirm_unblock();
+            assert_eq!(monitor.finish_unblock(&result), UnblockEnd::Nothing);
+        }
+    }
+
+    #[test]
+    fn trennen_und_schliessen_bei_sperre_geht_nicht() {
+        for (code, blocked) in [("routed", true), ("connecting", true)] {
+            let mut monitor = monitor_in(code, blocked);
+            let before = monitor.view();
+            assert_eq!(monitor.begin_disconnect(true), DisconnectStart::No, "{code}");
+            assert_eq!(monitor.view(), before, "{code}");
+        }
+    }
+
+    #[test]
+    fn trennen_und_schliessen_ersetzt_ein_laufendes_aufheben() {
+        let mut monitor = monitor_in("routed", true);
+        monitor.begin_close_unblock();
+        // Closing again while lifting runs asks as while disconnecting.
+        assert_eq!(monitor.begin_disconnect(true), DisconnectStart::Now);
+        assert_eq!(monitor.finish_unblock(&Ok(())), UnblockEnd::Nothing);
+        assert!(monitor.finish_disconnect(&Ok(())));
     }
 
     // --- Unblocking the internet ---
@@ -3330,7 +3547,7 @@ mod tests {
         let CloseDecision::Ask(dialog) = monitor.close_decision() else {
             panic!("Nachfrage erwartet")
         };
-        assert!(dialog.offers_disconnect);
+        assert_eq!(dialog.primary, Some(CloseAction::Disconnect));
         assert_eq!(dialog.keep_label.de(), "Verbunden lassen und schließen");
         // A "Disconnect" that was already requested can still be extended to closing.
         assert_eq!(monitor.begin_disconnect(false), DisconnectStart::Deferred);

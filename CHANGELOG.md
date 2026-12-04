@@ -5,6 +5,34 @@ All notable changes to Celata are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and Celata adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-04
+
+Hide Celata in the system tray with one click, lift a block of the internet while closing, and find the window
+in front again when you ask for it.
+
+### Added
+
+- The button "Hide to system tray" in the top bar, left of the moon or sun, removes the window and its entry in
+  the task bar. A click on the icon in the system tray brings it back. The button is there only while the icon is.
+
+### Changed
+
+- Closing while the internet is blocked now asks "Unblock internet?" and offers "Unblock internet", "Keep blocked
+  and close" and "Cancel", instead of "Disconnect and close".
+- "Start at login" now always starts Celata hidden in the system tray, also with "Keep running after closing" off.
+- Celata is built with Slint 1.19.1. Building from source needs Rust 1.95 or newer.
+- The README is short now; the details are in `docs/`.
+
+### Fixed
+
+- Under Wayland, a window that was covered or minimized stayed behind. A left click on the icon in the system
+  tray, a choice in its menu that needs the window and a second start of Celata now bring it to the front. Celata
+  opens the window again for this, so the desktop may place it elsewhere.
+- A question opened from the menu at the icon, such as the one before "Unblock internet", could stay hidden behind
+  other windows.
+
+[Compare with 0.9.0](https://github.com/derHouwer/celata/compare/v0.9.0...v0.9.1)
+
 ## [0.9.0] - 2026-11-26
 
 Updating from 0.8.1: install the new package or run the setup script of this version over it. Your settings, the
@@ -85,3 +113,9 @@ First public version.
 - Packages for Debian/Ubuntu and Fedora and a `PKGBUILD` for Arch Linux. They install the service unit
   (not started, not enabled) and create the group `celata`.
 - Optional donation hint, which can be turned off in the settings.
+
+---
+
+> **Documentation rule:** The README and the release notes stay short. New information goes into separate
+> documents such as `docs/` unless it is essential for getting started or using Celata. With every change,
+> first check whether existing content can be shortened before adding new content.

@@ -16,8 +16,8 @@ Issues are public. **Do not paste your Access-Token, passwords or logs that show
 If your internet is blocked right now, the [emergency exit](README.md#internet-blocked-emergency-exit) at
 the top of the README frees it.
 
-Before you report, [Known limitations](README.md#known-limitations) and
-[Troubleshooting](README.md#troubleshooting) may already have the answer. Problems of the VPN connection
+Before you report, [Known limitations](docs/known-limitations.md) and
+[Troubleshooting](docs/troubleshooting.md) may already have the answer. Problems of the VPN connection
 itself often belong to the hide.me client; its project has
 [its own issue tracker](https://github.com/eventure/hide.client.linux/issues).
 

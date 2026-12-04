@@ -250,8 +250,8 @@ pub(super) fn text(key: Key) -> &'static str {
              Internet gesperrt bleiben; Celata zeigt das beim nächsten Öffnen an."
         }
         Key::CloseBlockedText => {
-            "Dein Internet ist gesperrt. Wenn du Celata jetzt schließt, ohne zu trennen, bleibt die Sperre \
-             bestehen. „Trennen und schließen“ hebt sie auf; danach fließen deine Daten ohne VPN."
+            "Dein Internet ist gesperrt. Soll die Sperre aufgehoben werden, bevor Celata endet? Ohne Sperre \
+             fließen deine Daten ohne VPN. „Gesperrt lassen und schließen“ beendet Celata, die Sperre bleibt."
         }
         Key::CloseOfflineBlockedText => {
             "Dein Internet ist gesperrt, und der Dienst antwortet nicht. Nach dem Schließen hebst du die Sperre \

@@ -3,11 +3,14 @@
 
 //! The states Celata can show, and how they follow from what the service reports.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::arrival;
 use crate::daemon::{Client, Error, Flow, Observation, ServiceState};
 use crate::i18n::{Key, Phrase};
+use crate::latency;
 use crate::look::ExternalIp;
+use crate::protection::Choice;
 use crate::servers::is_valid_host;
 use crate::settings::{Ledger, Settings, untested_notice};
 use crate::switch::{self, Phase, SwitchResult, Target, untested_version};
@@ -42,7 +45,76 @@ pub enum DisplayState {
     ServiceStarting {
         blocked: bool,
     },
+    /// Celata restores the protection after a restart: it blocks, waits for a network and connects (feature 021).
+    Restoring {
+        step: RestoreStep,
+    },
+    /// The computer slept; until the tunnel carries traffic again, "Connected" would promise too much.
+    WakeCheck,
 }
+
+/// Steps of restoring the protection after a restart, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreStep {
+    /// The block is being set; nothing goes out meanwhile, because Celata itself sends nothing.
+    Blocking,
+    /// The block stands; Celata waits (at most [`RESTORE_NETWORK_WAIT`]) until a network is ready.
+    WaitingForNetwork,
+    /// Connecting to the remembered location.
+    Connecting,
+}
+
+/// What started a restoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOrigin {
+    /// Celata started (at login or by hand) with a remembered protection.
+    Startup,
+    /// The service came back by itself while Celata ran.
+    Reappeared,
+    /// The button "Try again".
+    Retry,
+}
+
+/// Why restoring ended without a connection. The internet stays blocked, except for the two cases that say so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreFailure {
+    /// The block could not be set; the internet is not protected.
+    RouteFailed(Phrase),
+    /// No network within [`RESTORE_NETWORK_WAIT`].
+    NoNetwork,
+    /// "Best location" needs the stored server list, and there is none.
+    NoServerList,
+    /// The remembered location is not in the stored list any more.
+    ChoiceUnavailable,
+    /// The service refused or could not connect; the reason as the service reports it.
+    ConnectFailed(Phrase),
+    /// The service is unreachable and could not be started; the internet is not protected.
+    ServiceUnreachable,
+}
+
+impl RestoreFailure {
+    /// The reason for the status card.
+    pub fn phrase(&self) -> Phrase {
+        match self {
+            Self::RouteFailed(reason) => Phrase::with_reason(Phrase::key(Key::RestoreFailedBlock), reason.clone()),
+            Self::NoNetwork => Phrase::key(Key::RestoreFailedNoNetwork),
+            Self::NoServerList => Phrase::key(Key::RestoreFailedNoList),
+            Self::ChoiceUnavailable => Phrase::key(Key::RestoreFailedChoiceGone),
+            Self::ConnectFailed(reason) => Phrase::fill(Key::RestoreFailedConnect, [reason.clone()]),
+            Self::ServiceUnreachable => Phrase::key(Key::RestoreUnprotected),
+        }
+    }
+
+    /// The failure leaves the internet open: the block could not be set, or there is no service to set it.
+    fn unprotected(&self) -> bool {
+        matches!(self, Self::RouteFailed(_) | Self::ServiceUnreachable)
+    }
+}
+
+/// How long Celata waits for the block to stand after `/route`.
+pub const RESTORE_BLOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long Celata waits for a network while the block stands.
+pub const RESTORE_NETWORK_WAIT: Duration = crate::netready::WAIT;
 
 /// Result of evaluating a state of the service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +263,22 @@ impl DisplayState {
                     Key::StateServiceStartingBlockedText,
                 )
             },
+            Self::Restoring {
+                step: RestoreStep::Blocking,
+            } => plain(Key::StateRestoringBlockingTitle, Key::StateRestoringBlockingText),
+            Self::Restoring {
+                step: RestoreStep::WaitingForNetwork,
+            } => Message {
+                warning: true,
+                ..plain(Key::StateRestoringNetworkTitle, Key::StateRestoringNetworkText)
+            },
+            Self::Restoring {
+                step: RestoreStep::Connecting,
+            } => Message {
+                warning: true,
+                ..plain(Key::StateRestoringTitle, Key::StateRestoringText)
+            },
+            Self::WakeCheck => plain(Key::StateWakeCheckTitle, Key::StateWakeCheckText),
         }
     }
 }
@@ -378,7 +466,8 @@ pub fn close_decision(display: Option<&DisplayState>) -> CloseDecision {
     };
     let disconnect = Some(CloseAction::Disconnect);
     match display {
-        Some(DisplayState::Connected { .. }) => {
+        // After sleep the connection is still the user's: asked like a connection.
+        Some(DisplayState::Connected { .. } | DisplayState::WakeCheck) => {
             dialog(Key::CloseConnectedText, disconnect, Key::CloseKeepConnected, None)
         }
         // A switch asks like a connection attempt.
@@ -388,7 +477,8 @@ pub fn close_decision(display: Option<&DisplayState>) -> CloseDecision {
             | DisplayState::Switching { .. }
             | DisplayState::Reapplying { .. },
         ) => dialog(Key::CloseBusyText, disconnect, Key::CloseKeepConnected, None),
-        Some(DisplayState::ConnectingBlocked | DisplayState::Blocked) => dialog(
+        // While restoring the block stands or is being set, and nothing is connected yet: asked like a block.
+        Some(DisplayState::ConnectingBlocked | DisplayState::Blocked | DisplayState::Restoring { .. }) => dialog(
             Key::CloseBlockedText,
             Some(CloseAction::Unblock),
             Key::CloseKeepBlocked,
@@ -415,6 +505,20 @@ pub struct Notice {
 }
 
 impl ConnectResult {
+    /// Why a restoring with this result did not connect; `None` when it did.
+    pub fn restore_failure(&self) -> Option<RestoreFailure> {
+        let reason = match self {
+            Self::Connected => return None,
+            Self::NotStarted(error)
+            | Self::FailedReleased(error)
+            | Self::FailedBlocked(error)
+            | Self::ReleaseFailed(error) => error.phrase(),
+            Self::Rejected(message) => Phrase::raw(message),
+            Self::Untested(version) => untested_notice(version),
+        };
+        Some(RestoreFailure::ConnectFailed(reason))
+    }
+
     fn notice(&self) -> Option<Notice> {
         let text = |text: Key, error: &Error| Phrase::with_reason(Phrase::key(text), error.phrase());
         let (text, command) = match self {
@@ -479,6 +583,15 @@ pub struct StatusView {
     pub fix_rule: bool,
     /// Show the link to the setup guide.
     pub guide_link: bool,
+    /// Why restoring ended without a connection, with the buttons for the ways out.
+    pub restore_failure: Option<Phrase>,
+    /// The button "Try again".
+    pub retry_button: bool,
+    /// The button "Choose another location".
+    pub choose_location_button: bool,
+    /// The internet is open although a protection is remembered: the block could not be set, or there is no
+    /// service to set it.
+    pub unprotected: bool,
 }
 
 /// The button "Start service" in the status card.
@@ -510,6 +623,14 @@ pub struct Monitor {
     external_ip: ExternalIp,
     /// Start of the service by Celata.
     start: StartTracker,
+    /// Restoring the protection after a restart (feature 021).
+    restore: RestoreTracker,
+    /// Check after sleep, while "Checking connection after sleep …" is shown.
+    wake: Option<WakeTracker>,
+    /// The attempt the user started on "Locations" or in the menu, followed up to "Connected".
+    arrival: arrival::Tracker,
+    /// Rises whenever the display changes its kind or the connected server (see [`Monitor::epoch`]).
+    epoch: u64,
 }
 
 /// What Celata knows and does about starting the service, for this session only; nothing of it is stored.
@@ -547,6 +668,94 @@ enum StartPhase {
         unit_ready: bool,
         own: bool,
     },
+}
+
+/// What Celata knows about restoring the protection, for this session only (the choice itself lives in the file of
+/// [`crate::protection`]).
+#[derive(Debug, Clone, Default)]
+struct RestoreTracker {
+    /// A remembered protection applies; the first answer of the service decides whether it is needed.
+    expected: Option<(Choice, RestoreOrigin)>,
+    /// The running restoring.
+    run: Option<Run>,
+    /// The next thing the thread "restore" has to do, waiting for `take_restore_job`.
+    job: Option<RestoreJob>,
+    /// Why the last restoring ended without a connection; it stays until the user acts or the service connects.
+    failure: Option<RestoreFailure>,
+    /// The remembered choice, for the selection in the overview and for "Try again".
+    choice: Option<Choice>,
+    /// Celata holds back its own requests since it was told to expect a restoring; released once.
+    held: bool,
+    /// The service was unreachable (not: starting) and has not answered since.
+    gone: bool,
+    /// The service answered after it was gone, and was not connected: whether the block stands. Waits for
+    /// `service_returned`.
+    returned: Option<bool>,
+    /// A restoring that began because the service came back failed; no further one begins by itself until the
+    /// user acts or the service has connected once (a service that crashes again and again must not be answered
+    /// again and again).
+    reappeared_failed: bool,
+}
+
+/// One restoring in progress.
+#[derive(Debug, Clone)]
+struct Run {
+    choice: Choice,
+    step: RestoreStep,
+    /// Since when the step runs.
+    since: Instant,
+    origin: RestoreOrigin,
+    /// The host the choice was resolved to, once known.
+    target: Option<String>,
+}
+
+/// What the thread "restore" does when it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreJob {
+    pub choice: Choice,
+    /// `Blocking`: send `/route` first. `WaitingForNetwork`: the block stands already.
+    pub step: RestoreStep,
+}
+
+/// What the thread "restore" sees each time it looks, and what the monitor answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreTick {
+    /// Keep waiting.
+    Wait,
+    /// Network is ready: resolve the choice and connect.
+    Connect,
+    /// Over (given up, or the user took over): leave the thread.
+    Stop,
+}
+
+/// The end of the thread "restore".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// Connected to this host.
+    Connected(String),
+    Failed(RestoreFailure),
+}
+
+/// What the end of a restoring means for the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreEnd {
+    /// The connection stands: remember this choice anew.
+    Connected(Choice),
+    /// Ended with a reason, which the status card shows.
+    Failed,
+    /// The user took over meanwhile; nothing to do.
+    Ignored,
+}
+
+/// Check after sleep: the tunnel counts as carrying traffic again once the counter or the connection changed.
+#[derive(Debug, Clone, Default)]
+struct WakeTracker {
+    /// The first answer after waking was seen.
+    first: bool,
+    rx: Option<u64>,
+    since: Option<String>,
+    /// The server that was connected, for the lists.
+    server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,9 +909,84 @@ impl Monitor {
         self.display.as_ref()
     }
 
+    /// Counter of the display: it rises whenever the display changes its kind or the connected server. A value
+    /// that was measured under one counter does not belong to another.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The situation for the response time measurement. Measuring is possible only while no operation of Celata's
+    /// own runs and Celata may send requests of its own at all.
+    pub fn latency_situation(&self) -> latency::Situation {
+        use latency::Situation;
+        if !self.network_allowed() || self.action.is_some() {
+            return Situation::Off;
+        }
+        let Some(display) = &self.display else {
+            return Situation::Waiting;
+        };
+        match display {
+            DisplayState::NotConnected => Situation::Free,
+            DisplayState::Connected { server: Some(host) } => Situation::Connected {
+                host: host.clone(),
+                gateway: self.service.as_ref().and_then(ServiceState::tunnel_peer),
+            },
+            DisplayState::ServiceUnreachable
+            | DisplayState::NoPermission
+            | DisplayState::ServiceStarting { blocked: false } => Situation::Waiting,
+            DisplayState::Connected { server: None }
+            | DisplayState::Connecting
+            | DisplayState::ConnectingBlocked
+            | DisplayState::Disconnecting
+            | DisplayState::Switching { .. }
+            | DisplayState::Reapplying { .. }
+            | DisplayState::Blocked
+            | DisplayState::ServiceUnreachableBlocked
+            | DisplayState::ServiceStarting { blocked: true }
+            | DisplayState::Restoring { .. }
+            | DisplayState::WakeCheck => Situation::Off,
+        }
+    }
+
+    /// May a measurement that began under the counter `epoch` send its next request? Only while the display is
+    /// still the same and the situation still allows measuring.
+    pub fn may_probe(&self, epoch: u64) -> bool {
+        self.epoch == epoch
+            && matches!(
+                self.latency_situation(),
+                latency::Situation::Free | latency::Situation::Connected { .. }
+            )
+    }
+
     /// Number of notices set so far; it grows with every new notice, even with the same text.
     pub fn notice_count(&self) -> u64 {
         self.notice_count
+    }
+
+    /// The latest arrival after an attempt the user started on "Locations" or in the menu: its number and origin.
+    /// It comes with the display "Connected" and is never repeated.
+    pub fn arrival(&self) -> Option<(u64, arrival::Origin)> {
+        self.arrival.arrival()
+    }
+
+    /// The attempt that began just now (connecting, switching to another server, or "Try again") was started
+    /// from `origin`. Without a running attempt of that kind nothing happens.
+    pub fn attempt_from(&mut self, origin: arrival::Origin) {
+        let running = match &self.action {
+            Some(Action::Connect { .. }) => true,
+            Some(Action::Switch { reapply, .. }) => !*reapply,
+            Some(_) => false,
+            None => matches!(
+                &self.restore.run,
+                Some(Run {
+                    origin: RestoreOrigin::Retry,
+                    ..
+                })
+            ),
+        };
+        if running {
+            self.arrival.attempt_from(origin);
+        }
     }
 
     fn count_notice(&mut self) {
@@ -731,6 +1015,8 @@ impl Monitor {
     pub fn begin_connect(&mut self, host: &str) -> Option<Start> {
         if self.view().can_connect {
             let was_free = self.display == Some(DisplayState::NotConnected);
+            self.user_acts();
+            self.arrival.begin();
             self.action = Some(Action::Connect {
                 was_free,
                 target: host.to_owned(),
@@ -751,6 +1037,7 @@ impl Monitor {
         if host.eq_ignore_ascii_case(&from) {
             return None;
         }
+        self.arrival.begin();
         self.action = Some(Action::Switch {
             from: from.clone(),
             to: host.to_owned(),
@@ -818,6 +1105,7 @@ impl Monitor {
         };
         let from = from.clone();
         self.action = None;
+        self.arrival.failed();
         self.notice = Some(Notice {
             text: notice,
             command: None,
@@ -850,6 +1138,8 @@ impl Monitor {
         if !self.can_route(kill_switch) {
             return false;
         }
+        self.user_acts();
+        self.arrival.begin();
         self.action = Some(Action::Route);
         self.notice = None;
         true
@@ -889,6 +1179,7 @@ impl Monitor {
         let ReapplyGate::Now(host) = self.reapply_gate() else {
             return None;
         };
+        self.arrival.begin();
         self.action = Some(Action::Switch {
             from: host.clone(),
             to: host.clone(),
@@ -920,6 +1211,7 @@ impl Monitor {
         *called = true;
         let reapply = *reapply;
         if let Some(closing) = *stop {
+            self.arrival.begin();
             self.action = Some(Action::Disconnect { closing });
             self.show(DisplayState::Disconnecting, None);
             return false;
@@ -945,6 +1237,12 @@ impl Monitor {
         };
         let (from, to, reapply) = (from.clone(), to.clone(), *reapply);
         self.action = None;
+        // Only a switch to another server counts as an arrival; the way back, a refusal and reconnecting do not.
+        if !reapply && matches!(result, SwitchResult::Switched) {
+            self.arrival.succeeded(true);
+        } else {
+            self.arrival.failed();
+        }
         self.notice = if reapply {
             // Success is reported by the message only; errors additionally stay in the status card.
             match result {
@@ -973,6 +1271,12 @@ impl Monitor {
         // If "Disconnect and close" replaced the attempt, its sequence continues to apply.
         if matches!(self.action, Some(Action::Connect { .. })) {
             self.action = None;
+            if matches!(result, ConnectResult::Connected) {
+                let connected = matches!(self.display, Some(DisplayState::Connected { .. }));
+                self.arrival.succeeded(connected);
+            } else {
+                self.arrival.failed();
+            }
             self.notice = result.notice();
             self.count_notice();
         }
@@ -990,6 +1294,7 @@ impl Monitor {
                 Some(false) if !closing => DisconnectStart::No,
                 _ => {
                     *stop = Some(closing);
+                    self.arrival.begin();
                     self.notice = None;
                     self.show(DisplayState::Disconnecting, None);
                     DisconnectStart::Deferred
@@ -1012,6 +1317,8 @@ impl Monitor {
         if !allowed {
             return DisconnectStart::No;
         }
+        self.user_acts();
+        self.arrival.begin();
         self.action = Some(Action::Disconnect { closing });
         self.notice = None;
         self.show(DisplayState::Disconnecting, None);
@@ -1035,6 +1342,8 @@ impl Monitor {
         let confirmed = self.unblock_asked && self.view().can_unblock;
         self.unblock_asked = false;
         if confirmed {
+            self.user_acts();
+            self.arrival.begin();
             // Also replaces a connection attempt started from the blocked state; `/destroy` waits for its end.
             self.action = Some(Action::Unblock { closing: false });
             self.notice = None;
@@ -1058,6 +1367,8 @@ impl Monitor {
             return false;
         }
         self.unblock_asked = false;
+        self.user_acts();
+        self.arrival.begin();
         // Also replaces a connection attempt started from the blocked state; `/destroy` waits for its end.
         self.action = Some(Action::Unblock { closing: true });
         self.notice = None;
@@ -1137,6 +1448,8 @@ impl Monitor {
                 }
                 Update::Show(display) => {
                     let display = self.during_connect(display);
+                    let display = self.during_restore(display);
+                    let display = self.during_wake(display, &state);
                     // Only on the transition to "Connected": the notice after a way back or a refused switch should
                     // survive the confirmation by `/state`.
                     let entering = !matches!(self.display, Some(DisplayState::Connected { .. }));
@@ -1144,7 +1457,11 @@ impl Monitor {
                         self.notice = None;
                     }
                     let connected = matches!(display, DisplayState::Connected { .. });
+                    if connected {
+                        self.restore.failure = None;
+                    }
                     self.show(display, None);
+                    self.answered(&state.code, blocked);
                     if connected && state.code == "connected" {
                         self.service = Some(state);
                     }
@@ -1185,6 +1502,339 @@ impl Monitor {
             }
         };
         (flow, self.view() != before)
+    }
+
+    // --- Restoring the protection after a restart (feature 021) ---
+
+    /// A remembered protection applies. From now on Celata sends nothing of its own (`network_allowed`) until the
+    /// first answer of the service has decided whether anything is to be restored.
+    pub fn expect_restore(&mut self, choice: Choice, origin: RestoreOrigin) {
+        self.restore.choice = Some(choice.clone());
+        self.restore.expected = Some((choice, origin));
+        self.restore.held = true;
+        self.restore.failure = None;
+    }
+
+    /// May Celata send requests of its own (server list, names of the streaming servers, the check for a new
+    /// version, the public address)? Not while a restoring is expected or runs: the block must stand first.
+    pub fn network_allowed(&self) -> bool {
+        self.restore.expected.is_none() && self.restore.run.is_none()
+    }
+
+    /// Once, when Celata may send requests again after it held them back since `expect_restore`.
+    pub fn take_network_released(&mut self) -> bool {
+        if self.restore.held && self.network_allowed() {
+            self.restore.held = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The remembered choice while a restoring runs or has failed, for the selection in the overview.
+    pub fn restore_choice(&self) -> Option<&Choice> {
+        self.restore.choice.as_ref()
+    }
+
+    /// Whether a restoring is expected or runs.
+    pub fn restoring(&self) -> bool {
+        !self.network_allowed()
+    }
+
+    /// The service came back by itself while Celata ran, and is not connected: `Some(block stands)`, once. The
+    /// caller decides from the file and the settings as they are now and then calls `restore_after_return`.
+    pub fn service_returned(&mut self) -> Option<bool> {
+        self.restore.returned.take()
+    }
+
+    /// Restores the remembered `choice` after the service came back. Only without a connection, an operation or a
+    /// restoring; otherwise nothing happens.
+    pub fn restore_after_return(&mut self, choice: Choice, routes_stand: bool) -> bool {
+        let free = matches!(self.display, Some(DisplayState::NotConnected | DisplayState::Blocked));
+        if !free || self.action.is_some() || self.restore.run.is_some() {
+            return false;
+        }
+        self.restore.choice = Some(choice.clone());
+        self.start_run(choice, RestoreOrigin::Reappeared, routes_stand);
+        true
+    }
+
+    /// The thread "restore" has something to do; once per restoring.
+    pub fn take_restore_job(&mut self) -> Option<RestoreJob> {
+        self.restore.job.take()
+    }
+
+    fn start_run(&mut self, choice: Choice, origin: RestoreOrigin, routes_stand: bool) {
+        let step = if routes_stand {
+            RestoreStep::WaitingForNetwork
+        } else {
+            RestoreStep::Blocking
+        };
+        self.restore.run = Some(Run {
+            choice: choice.clone(),
+            step,
+            since: Instant::now(),
+            origin,
+            target: None,
+        });
+        self.restore.job = Some(RestoreJob { choice, step });
+        self.restore.failure = None;
+        self.arrival.begin();
+        self.notice = None;
+        self.show(DisplayState::Restoring { step }, None);
+    }
+
+    /// The thread "restore" looks: do the block routes stand, is a network ready? The monitor alone keeps the time
+    /// limits ([`RESTORE_BLOCK_WAIT`], [`RESTORE_NETWORK_WAIT`]).
+    pub fn restore_tick(&mut self, now: Instant, routes: bool, network: bool) -> RestoreTick {
+        let Some(run) = &mut self.restore.run else {
+            return RestoreTick::Stop;
+        };
+        let waited = now.saturating_duration_since(run.since);
+        match run.step {
+            RestoreStep::Blocking if routes => {
+                run.step = RestoreStep::WaitingForNetwork;
+                run.since = now;
+                self.show(
+                    DisplayState::Restoring {
+                        step: RestoreStep::WaitingForNetwork,
+                    },
+                    None,
+                );
+                self.restore_tick(now, routes, network)
+            }
+            RestoreStep::Blocking if waited >= RESTORE_BLOCK_WAIT => {
+                self.fail_run(RestoreFailure::RouteFailed(Phrase::key(Key::RestoreBlockTimeout)));
+                RestoreTick::Stop
+            }
+            RestoreStep::WaitingForNetwork if network => {
+                run.step = RestoreStep::Connecting;
+                run.since = now;
+                self.show(
+                    DisplayState::Restoring {
+                        step: RestoreStep::Connecting,
+                    },
+                    None,
+                );
+                RestoreTick::Connect
+            }
+            RestoreStep::WaitingForNetwork if waited >= RESTORE_NETWORK_WAIT => {
+                self.fail_run(RestoreFailure::NoNetwork);
+                RestoreTick::Stop
+            }
+            RestoreStep::Blocking | RestoreStep::WaitingForNetwork | RestoreStep::Connecting => RestoreTick::Wait,
+        }
+    }
+
+    /// `/route` did not work: the internet stays open, and the card says so.
+    pub fn restore_route_failed(&mut self, reason: Phrase) {
+        if matches!(&self.restore.run, Some(run) if run.step == RestoreStep::Blocking) {
+            self.fail_run(RestoreFailure::RouteFailed(reason));
+        }
+    }
+
+    /// The choice was resolved to `host`; the target is named while connecting.
+    pub fn restore_resolved(&mut self, host: &str) {
+        if let Some(run) = &mut self.restore.run {
+            run.target = Some(host.to_owned());
+        }
+    }
+
+    /// The thread "restore" ends. A restoring the user took over meanwhile is ignored.
+    pub fn finish_restore(&mut self, outcome: RestoreOutcome) -> RestoreEnd {
+        let Some(run) = self.restore.run.clone() else {
+            return RestoreEnd::Ignored;
+        };
+        match outcome {
+            RestoreOutcome::Connected(host) => {
+                self.restore.run = None;
+                self.restore.failure = None;
+                self.restore.reappeared_failed = false;
+                self.arrival.succeeded(true);
+                self.show(DisplayState::Connected { server: Some(host) }, None);
+                RestoreEnd::Connected(run.choice)
+            }
+            RestoreOutcome::Failed(failure) => {
+                self.fail_run(failure);
+                RestoreEnd::Failed
+            }
+        }
+    }
+
+    /// Ends the running restoring with a reason: the block stays (or, when it could not be set, there is none),
+    /// and a hidden window comes back once.
+    fn fail_run(&mut self, failure: RestoreFailure) {
+        let Some(run) = self.restore.run.take() else {
+            return;
+        };
+        self.arrival.failed();
+        if run.origin == RestoreOrigin::Reappeared {
+            self.restore.reappeared_failed = true;
+        }
+        let display = if matches!(failure, RestoreFailure::RouteFailed(_)) {
+            DisplayState::NotConnected
+        } else {
+            DisplayState::Blocked
+        };
+        self.restore.failure = Some(failure);
+        self.start.reveal = true;
+        self.show(display, None);
+    }
+
+    /// The button "Try again": one more restoring with the remembered choice, only after a failure with a reason
+    /// and while nothing runs. Returns whether it began; the thread "restore" then takes the job.
+    pub fn retry_restore(&mut self) -> bool {
+        if self.restore.run.is_some() || self.restore.expected.is_some() || self.action.is_some() {
+            return false;
+        }
+        let routes_stand = match (&self.restore.failure, &self.display) {
+            (Some(RestoreFailure::ServiceUnreachable) | None, _) => return false,
+            (Some(_), Some(DisplayState::Blocked)) => true,
+            (Some(_), Some(DisplayState::NotConnected)) => false,
+            _ => return false,
+        };
+        let Some(choice) = self.restore.choice.clone() else {
+            return false;
+        };
+        self.restore.reappeared_failed = false;
+        self.start_run(choice, RestoreOrigin::Retry, routes_stand);
+        true
+    }
+
+    /// The user acts: no restoring continues, no reason stays, and the service may come back anew.
+    fn user_acts(&mut self) {
+        self.restore.run = None;
+        self.restore.job = None;
+        self.restore.expected = None;
+        self.restore.failure = None;
+        self.restore.reappeared_failed = false;
+        self.wake = None;
+    }
+
+    /// While a restoring is expected, an unreachable service that could not be started ends the waiting: nothing
+    /// can be blocked then, and the card says that the internet is not protected.
+    fn settle_expected(&mut self) {
+        if self.restore.expected.is_some()
+            && matches!(
+                self.display,
+                Some(
+                    DisplayState::ServiceUnreachable
+                        | DisplayState::ServiceUnreachableBlocked
+                        | DisplayState::NoPermission
+                )
+            )
+        {
+            self.restore.expected = None;
+            self.restore.failure = Some(RestoreFailure::ServiceUnreachable);
+            self.start.reveal = true;
+        }
+    }
+
+    /// An answer of the service with `code`: the first one after Celata expected a restoring decides about it,
+    /// and the first one after the service was gone is reported once (`service_returned`).
+    fn answered(&mut self, code: &str, blocked: bool) {
+        // The service itself is at work: wait for what it ends with.
+        let waiting = matches!(code, "connecting" | "dns lookup" | "disconnecting");
+        // An answer means the service is there: "not protected because there is no service" no longer holds.
+        if matches!(self.restore.failure, Some(RestoreFailure::ServiceUnreachable)) {
+            self.restore.failure = None;
+        }
+        // A start Celata made for a wish to connect: the wish applies, not the remembered protection.
+        let wished = self.start.then.is_some() || self.start.connect_due.is_some();
+        if code == "connected" {
+            self.restore.gone = false;
+            self.restore.reappeared_failed = false;
+        } else if self.restore.gone && !waiting {
+            self.restore.gone = false;
+            if !wished
+                && !self.restore.reappeared_failed
+                && self.restore.expected.is_none()
+                && self.restore.run.is_none()
+            {
+                self.restore.returned = Some(blocked);
+            }
+        }
+        let Some((choice, origin)) = self.restore.expected.clone() else {
+            return;
+        };
+        if waiting {
+            return;
+        }
+        self.restore.expected = None;
+        if code != "connected" {
+            self.start_run(choice, origin, blocked);
+        }
+    }
+
+    /// While a restoring runs, the states of the service show its step. A connection while the block is still
+    /// being set, or a disconnect coming from elsewhere, ends the restoring: someone else took over.
+    fn during_restore(&mut self, display: DisplayState) -> DisplayState {
+        let Some(run) = &self.restore.run else {
+            return display;
+        };
+        let step = run.step;
+        match display {
+            DisplayState::Connected { .. } | DisplayState::Disconnecting if step != RestoreStep::Connecting => {
+                self.restore.run = None;
+                self.restore.job = None;
+                display
+            }
+            DisplayState::NotConnected
+            | DisplayState::Blocked
+            | DisplayState::Connecting
+            | DisplayState::ConnectingBlocked
+            | DisplayState::Disconnecting
+            | DisplayState::Connected { .. } => DisplayState::Restoring { step },
+            other => other,
+        }
+    }
+
+    /// After sleep the first answer fixes the counter; the check ends when the counter moves or a new connection
+    /// stands. A state other than "connected" is shown as the service reports it.
+    fn during_wake(&mut self, display: DisplayState, state: &ServiceState) -> DisplayState {
+        let Some(wake) = &mut self.wake else {
+            return display;
+        };
+        if !matches!(display, DisplayState::Connected { .. }) || state.code != "connected" {
+            self.wake = None;
+            return display;
+        }
+        if !wake.first {
+            wake.first = true;
+            wake.rx = state.rx;
+            wake.since.clone_from(&state.since);
+            return DisplayState::WakeCheck;
+        }
+        let counter_moved = matches!((wake.rx, state.rx), (Some(before), Some(now)) if before != now);
+        let new_connection = matches!((&wake.since, &state.since), (Some(before), Some(now)) if before != now);
+        if counter_moved || new_connection {
+            self.wake = None;
+            display
+        } else {
+            DisplayState::WakeCheck
+        }
+    }
+
+    /// The computer woke from sleep. Only a shown connection is checked; nothing is sent to the service, and
+    /// nothing is stored.
+    pub fn woke(&mut self) -> bool {
+        let Some(DisplayState::Connected { server }) = &self.display else {
+            return false;
+        };
+        if self.action.is_some() || self.restore.run.is_some() || self.wake.is_some() {
+            return false;
+        }
+        self.wake = Some(WakeTracker {
+            server: server.clone(),
+            ..WakeTracker::default()
+        });
+        self.show(DisplayState::WakeCheck, None);
+        true
+    }
+
+    /// Whether "Checking connection after sleep …" is shown: the thread "details" then asks every second.
+    pub fn wake_checking(&self) -> bool {
+        self.wake.is_some()
     }
 
     // --- Start of the service ---
@@ -1482,8 +2132,10 @@ impl Monitor {
     /// connection attempt of Celata, so that there is always a way out. If the service is not reachable, only
     /// the emergency exit in the terminal remains.
     fn can_unblock(&self, display: &DisplayState) -> bool {
-        matches!(display, DisplayState::Blocked | DisplayState::ConnectingBlocked)
-            && matches!(self.action, None | Some(Action::Connect { .. }))
+        matches!(
+            display,
+            DisplayState::Blocked | DisplayState::ConnectingBlocked | DisplayState::Restoring { .. }
+        ) && matches!(self.action, None | Some(Action::Connect { .. }))
     }
 
     /// As long as the connection attempt of Celata is running, intermediate states such as `routed` keep
@@ -1518,11 +2170,27 @@ impl Monitor {
         if changed {
             self.external_ip = ExternalIp::Idle;
         }
-        if !matches!(display, DisplayState::Connected { .. }) {
+        let server_of = |display: &DisplayState| match display {
+            DisplayState::Connected { server } => server.clone(),
+            _ => None,
+        };
+        if changed || self.display.as_ref().map(server_of) != Some(server_of(&display)) {
+            self.epoch += 1;
+        }
+        // The last details stay while "Checking connection after sleep …" is shown.
+        if !matches!(display, DisplayState::Connected { .. } | DisplayState::WakeCheck) {
             self.service = None;
         }
+        if matches!(
+            display,
+            DisplayState::ServiceUnreachable | DisplayState::ServiceUnreachableBlocked
+        ) {
+            self.restore.gone = true;
+        }
+        self.arrival.displayed(&display);
         self.display = Some(display);
         self.detail = detail;
+        self.settle_expected();
     }
 
     /// Determining the public address: returns `true` if `/externalIps` should follow now. Only in
@@ -1533,7 +2201,8 @@ impl Monitor {
         let allowed = matches!(
             self.display,
             Some(DisplayState::Connected { .. } | DisplayState::NotConnected)
-        ) && self.action.is_none();
+        ) && self.action.is_none()
+            && self.network_allowed();
         if !allowed || !self.external_ip.due(now) {
             return false;
         }
@@ -1585,6 +2254,10 @@ impl Monitor {
                 start_button: StartButton::Hidden,
                 fix_rule: false,
                 guide_link: false,
+                restore_failure: None,
+                retry_button: false,
+                choose_location_button: false,
+                unprotected: false,
             };
         };
         let mut message = display.message();
@@ -1643,14 +2316,27 @@ impl Monitor {
             (Some(Action::Connect { target, .. }), DisplayState::Connecting | DisplayState::ConnectingBlocked) => {
                 Some(target.clone())
             }
+            // Restoring names its target once the choice is resolved; its title stays as it is.
+            (
+                _,
+                DisplayState::Restoring {
+                    step: RestoreStep::Connecting,
+                },
+            ) => self.restore.run.as_ref().and_then(|run| run.target.clone()),
             _ => None,
         };
-        if connect_target.is_some() {
+        if matches!(self.action, Some(Action::Connect { .. })) && connect_target.is_some() {
             message.title = match display {
                 DisplayState::ConnectingBlocked => Key::StateConnectingBlockedToTitle,
                 _ => Key::StateConnectingToTitle,
             };
         }
+        // The failure with its own text; "service unreachable" has the sentence "not protected" instead.
+        let shown_failure = self
+            .restore
+            .failure
+            .as_ref()
+            .filter(|failure| !matches!(failure, RestoreFailure::ServiceUnreachable));
         StatusView {
             message,
             server: match display {
@@ -1662,10 +2348,15 @@ impl Monitor {
             notice: self.notice.clone(),
             can_connect: self.action.is_none() && matches!(display, DisplayState::NotConnected | DisplayState::Blocked),
             connecting: matches!(self.action, Some(Action::Connect { .. })),
-            can_disconnect: (self.action.is_none() && matches!(display, DisplayState::Connected { .. }))
+            can_disconnect: (self.action.is_none()
+                && matches!(display, DisplayState::Connected { .. } | DisplayState::WakeCheck))
                 || matches!(self.action, Some(Action::Switch { stop: None, .. })),
             can_switch: self.action.is_none() && self.connected_server().is_some(),
-            connected_host: self.connected_server().unwrap_or_default().to_owned(),
+            connected_host: self
+                .connected_server()
+                .or_else(|| self.wake.as_ref().and_then(|wake| wake.server.as_deref()))
+                .unwrap_or_default()
+                .to_owned(),
             switching: matches!(self.action, Some(Action::Switch { .. })),
             switch_target: match display {
                 DisplayState::Switching { target, .. } => Some(target.clone()),
@@ -1682,6 +2373,10 @@ impl Monitor {
             start_button,
             fix_rule: reason == Some(StartFailure::NeedsPassword),
             guide_link: matches!(reason, Some(StartFailure::NeedsPassword | StartFailure::NotInstalled)),
+            restore_failure: shown_failure.map(RestoreFailure::phrase),
+            retry_button: shown_failure.is_some() && self.restore.run.is_none(),
+            choose_location_button: shown_failure.is_some() && self.restore.run.is_none(),
+            unprotected: self.restore.failure.as_ref().is_some_and(RestoreFailure::unprotected),
         }
     }
 }
@@ -3921,5 +4616,946 @@ mod tests {
         for result in &not_tried {
             assert!(!result.name_failed(), "{result:?}");
         }
+    }
+    // --- Restoring the protection after a restart ---
+
+    // The tests compare with `Monitor::display`, an `Option`.
+    #[allow(clippy::unnecessary_wraps)]
+    fn restoring(step: RestoreStep) -> Option<DisplayState> {
+        Some(DisplayState::Restoring { step })
+    }
+
+    /// A monitor that expects a restoring and has had the first answer of the service.
+    fn restoring_monitor(code: &str, routes: bool) -> Monitor {
+        let mut monitor = Monitor::new();
+        monitor.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        monitor.observe(observed(code, None, routes));
+        monitor
+    }
+
+    #[test]
+    fn restore_holds_back_requests_until_the_first_answer() {
+        let mut monitor = Monitor::new();
+        assert!(monitor.network_allowed());
+        monitor.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        assert!(!monitor.network_allowed());
+        assert!(!monitor.take_network_released());
+        monitor.observe(observed("clean", None, false));
+        assert!(!monitor.network_allowed(), "the run holds them back until it ends");
+        assert!(monitor.take_restore_job().is_some());
+        assert!(monitor.take_restore_job().is_none(), "one job per run");
+    }
+
+    #[test]
+    fn restore_starts_with_the_block_when_no_routes_stand() {
+        let monitor = restoring_monitor("clean", false);
+        assert_eq!(monitor.display(), restoring(RestoreStep::Blocking).as_ref());
+    }
+
+    #[test]
+    fn restore_skips_the_block_when_routes_stand() {
+        let mut monitor = restoring_monitor("clean", true);
+        assert_eq!(monitor.display(), restoring(RestoreStep::WaitingForNetwork).as_ref());
+        assert_eq!(
+            monitor.take_restore_job().map(|job| job.step),
+            Some(RestoreStep::WaitingForNetwork)
+        );
+    }
+
+    #[test]
+    fn restore_connected_at_start_needs_nothing() {
+        let mut monitor = Monitor::new();
+        monitor.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        monitor.observe(observed("connected", Some("nl.hideservers.net"), true));
+        assert!(monitor.take_restore_job().is_none());
+        assert!(monitor.network_allowed());
+        assert!(matches!(monitor.display(), Some(DisplayState::Connected { .. })));
+    }
+
+    #[test]
+    fn restore_waits_for_the_service_to_finish_its_own_work() {
+        let mut monitor = Monitor::new();
+        monitor.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        monitor.observe(observed("connecting", None, true));
+        assert!(monitor.take_restore_job().is_none());
+        assert!(!monitor.network_allowed());
+        monitor.observe(observed("connected", Some("nl.hideservers.net"), true));
+        assert!(monitor.network_allowed());
+    }
+
+    #[test]
+    fn restore_runs_through_the_three_steps() {
+        let mut monitor = restoring_monitor("clean", false);
+        let now = Instant::now();
+        assert_eq!(monitor.restore_tick(now, false, false), RestoreTick::Wait);
+        assert_eq!(monitor.restore_tick(now, true, false), RestoreTick::Wait);
+        assert_eq!(monitor.display(), restoring(RestoreStep::WaitingForNetwork).as_ref());
+        assert_eq!(monitor.restore_tick(now, true, true), RestoreTick::Connect);
+        assert_eq!(monitor.display(), restoring(RestoreStep::Connecting).as_ref());
+        // While connecting, the states of the service keep showing the step.
+        monitor.observe(observed("connecting", None, true));
+        assert_eq!(monitor.display(), restoring(RestoreStep::Connecting).as_ref());
+        assert_eq!(
+            monitor.finish_restore(RestoreOutcome::Connected("nl.hideservers.net".to_owned())),
+            RestoreEnd::Connected(Choice::Best)
+        );
+        assert!(matches!(monitor.display(), Some(DisplayState::Connected { .. })));
+        assert!(monitor.take_network_released());
+        assert!(!monitor.take_network_released(), "once");
+    }
+
+    #[test]
+    fn restore_gives_up_without_a_block_after_ten_seconds() {
+        let mut monitor = restoring_monitor("clean", false);
+        let start = Instant::now();
+        assert_eq!(
+            monitor.restore_tick(start + RESTORE_BLOCK_WAIT, false, true),
+            RestoreTick::Stop
+        );
+        // The internet is open: the card says so.
+        assert_eq!(monitor.display(), Some(&DisplayState::NotConnected));
+        assert!(monitor.view().unprotected);
+        assert!(monitor.view().restore_failure.is_some());
+    }
+
+    #[test]
+    fn restore_without_a_network_stays_blocked_after_a_minute() {
+        let mut monitor = restoring_monitor("clean", true);
+        let start = Instant::now();
+        assert_eq!(monitor.restore_tick(start, true, false), RestoreTick::Wait);
+        assert_eq!(
+            monitor.restore_tick(start + RESTORE_NETWORK_WAIT + Duration::from_secs(1), true, false),
+            RestoreTick::Stop
+        );
+        assert_eq!(monitor.display(), Some(&DisplayState::Blocked));
+        let view = monitor.view();
+        assert!(!view.unprotected);
+        assert!(view.retry_button);
+        assert_eq!(view.restore_failure, Some(RestoreFailure::NoNetwork.phrase()));
+    }
+
+    #[test]
+    fn restore_failed_connect_keeps_the_block_and_shows_the_reason() {
+        let mut monitor = restoring_monitor("clean", true);
+        let now = Instant::now();
+        monitor.restore_tick(now, true, true);
+        let failure = RestoreFailure::ConnectFailed(Phrase::raw("refused"));
+        assert_eq!(
+            monitor.finish_restore(RestoreOutcome::Failed(failure)),
+            RestoreEnd::Failed
+        );
+        assert_eq!(monitor.display(), Some(&DisplayState::Blocked));
+        assert!(monitor.view().restore_failure.is_some());
+        assert!(monitor.network_allowed(), "the run is over");
+    }
+
+    #[test]
+    fn restore_an_ended_run_is_ignored() {
+        let mut monitor = restoring_monitor("clean", true);
+        // Any action of the user takes the restoring over.
+        monitor.user_acts();
+        assert_eq!(
+            monitor.finish_restore(RestoreOutcome::Connected("nl.hideservers.net".to_owned())),
+            RestoreEnd::Ignored
+        );
+    }
+
+    #[test]
+    fn restore_retry_needs_a_failure_with_a_reason() {
+        let mut monitor = restoring_monitor("clean", true);
+        assert!(!monitor.retry_restore(), "while it runs");
+        let start = Instant::now();
+        monitor.restore_tick(start + RESTORE_NETWORK_WAIT + Duration::from_secs(1), true, false);
+        assert!(monitor.retry_restore());
+        assert_eq!(monitor.display(), restoring(RestoreStep::WaitingForNetwork).as_ref());
+        assert!(monitor.take_restore_job().is_some());
+        assert!(!monitor.retry_restore(), "not twice");
+    }
+
+    #[test]
+    fn restore_the_user_can_unblock_while_it_runs() {
+        for step in [
+            RestoreStep::Blocking,
+            RestoreStep::WaitingForNetwork,
+            RestoreStep::Connecting,
+        ] {
+            let mut monitor = Monitor::new();
+            monitor.show(DisplayState::Restoring { step }, None);
+            assert!(monitor.view().can_unblock, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn restore_service_that_cannot_be_reached_says_the_internet_is_open() {
+        let mut monitor = Monitor::new();
+        monitor.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: false,
+        });
+        let view = monitor.view();
+        assert!(view.unprotected);
+        assert!(monitor.network_allowed());
+    }
+
+    #[test]
+    fn restore_service_return_is_reported_once() {
+        let mut monitor = Monitor::new();
+        monitor.observe(observed("clean", None, false));
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: false,
+        });
+        assert_eq!(monitor.service_returned(), None);
+        monitor.observe(observed("clean", None, true));
+        assert_eq!(monitor.service_returned(), Some(true));
+        assert_eq!(monitor.service_returned(), None, "once");
+    }
+
+    #[test]
+    fn restore_after_a_failed_return_it_does_not_repeat_by_itself() {
+        let mut monitor = Monitor::new();
+        monitor.observe(observed("clean", None, false));
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: false,
+        });
+        monitor.observe(observed("clean", None, false));
+        assert_eq!(monitor.service_returned(), Some(false));
+        assert!(monitor.restore_after_return(Choice::Best, false));
+        monitor.restore_tick(Instant::now() + RESTORE_BLOCK_WAIT, false, false);
+        // The service goes away and comes back again: nothing happens until the user acts.
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: false,
+        });
+        monitor.observe(observed("clean", None, false));
+        assert_eq!(monitor.service_returned(), None);
+    }
+
+    #[test]
+    fn restore_connected_service_is_never_restored_again() {
+        let mut monitor = Monitor::new();
+        monitor.observe(observed("connected", Some("nl.hideservers.net"), true));
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: true,
+        });
+        monitor.observe(observed("connected", Some("nl.hideservers.net"), true));
+        assert_eq!(monitor.service_returned(), None);
+    }
+
+    // --- Checking the connection after sleep ---
+
+    fn connected_with(rx: Option<u64>, since: &str) -> Observation {
+        Observation::State {
+            state: ServiceState {
+                code: "connected".to_owned(),
+                host: Some("nl.hideservers.net".to_owned()),
+                rx,
+                since: Some(since.to_owned()),
+                ..ServiceState::default()
+            },
+            blocked: true,
+        }
+    }
+
+    #[test]
+    fn wake_check_ends_when_the_counter_moves() {
+        let mut monitor = Monitor::new();
+        monitor.observe(connected_with(Some(100), "t1"));
+        assert!(monitor.woke());
+        assert_eq!(monitor.display(), Some(&DisplayState::WakeCheck));
+        monitor.observe(connected_with(Some(100), "t1"));
+        assert_eq!(
+            monitor.display(),
+            Some(&DisplayState::WakeCheck),
+            "first answer: counter fixed"
+        );
+        monitor.observe(connected_with(Some(100), "t1"));
+        assert_eq!(monitor.display(), Some(&DisplayState::WakeCheck), "no movement yet");
+        monitor.observe(connected_with(Some(250), "t1"));
+        assert!(matches!(monitor.display(), Some(DisplayState::Connected { .. })));
+        assert!(!monitor.wake_checking());
+    }
+
+    #[test]
+    fn wake_check_ends_with_a_new_connection() {
+        let mut monitor = Monitor::new();
+        monitor.observe(connected_with(None, "t1"));
+        monitor.woke();
+        monitor.observe(connected_with(None, "t1"));
+        monitor.observe(connected_with(None, "t1"));
+        assert_eq!(monitor.display(), Some(&DisplayState::WakeCheck));
+        monitor.observe(connected_with(None, "t2"));
+        assert!(matches!(monitor.display(), Some(DisplayState::Connected { .. })));
+    }
+
+    #[test]
+    fn wake_check_hands_over_when_the_service_says_otherwise() {
+        let mut monitor = Monitor::new();
+        monitor.observe(connected_with(Some(1), "t1"));
+        monitor.woke();
+        monitor.observe(observed("clean", None, true));
+        assert_eq!(monitor.display(), Some(&DisplayState::Blocked));
+        assert!(!monitor.wake_checking());
+    }
+
+    #[test]
+    fn wake_check_only_starts_from_a_connection() {
+        let mut monitor = Monitor::new();
+        monitor.observe(observed("clean", None, true));
+        assert!(!monitor.woke());
+        monitor.observe(connected_with(Some(1), "t1"));
+        assert!(monitor.woke());
+        assert!(!monitor.woke(), "not while it runs");
+    }
+
+    #[test]
+    fn wake_check_lets_the_user_disconnect_but_not_switch() {
+        let mut monitor = Monitor::new();
+        monitor.observe(connected_with(Some(1), "t1"));
+        monitor.woke();
+        let view = monitor.view();
+        assert!(view.can_disconnect);
+        assert!(!view.can_switch);
+        assert_eq!(view.connected_host, "nl.hideservers.net");
+    }
+    #[test]
+    fn restore_service_that_comes_back_clears_the_unprotected_note() {
+        let mut monitor = Monitor::new();
+        monitor.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: false,
+        });
+        assert!(monitor.view().unprotected);
+        // The service comes back by itself: it is reported, and the note is gone.
+        monitor.observe(observed("clean", None, false));
+        assert!(!monitor.view().unprotected);
+        assert_eq!(monitor.service_returned(), Some(false));
+    }
+
+    #[test]
+    fn restore_a_start_for_a_wish_to_connect_is_not_a_return() {
+        let mut monitor = Monitor::new();
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: false,
+        });
+        assert!(monitor.request_start(Some("nl.hideservers.net".to_owned())));
+        monitor.observe(observed("clean", None, false));
+        assert_eq!(monitor.service_returned(), None);
+    }
+    #[test]
+    fn restore_unblocking_while_it_runs_ends_the_run() {
+        for routes in [true, false] {
+            let mut monitor = restoring_monitor("clean", routes);
+            assert!(monitor.ask_unblock());
+            assert!(monitor.confirm_unblock());
+            assert_eq!(
+                monitor.finish_restore(RestoreOutcome::Connected("nl.hideservers.net".to_owned())),
+                RestoreEnd::Ignored,
+                "a result that arrives late changes nothing"
+            );
+            assert!(monitor.network_allowed());
+        }
+    }
+
+    #[test]
+    fn restore_unblocking_after_a_failure_clears_the_reason() {
+        let mut monitor = restoring_monitor("clean", true);
+        let start = Instant::now();
+        monitor.restore_tick(start + RESTORE_NETWORK_WAIT + Duration::from_secs(1), true, false);
+        assert!(monitor.view().restore_failure.is_some());
+        assert!(monitor.ask_unblock());
+        assert!(monitor.confirm_unblock());
+        assert!(monitor.view().restore_failure.is_none());
+        assert!(!monitor.retry_restore(), "nothing to retry any more");
+    }
+
+    #[test]
+    fn restore_closing_during_the_run_asks_like_with_a_block() {
+        for step in [
+            RestoreStep::Blocking,
+            RestoreStep::WaitingForNetwork,
+            RestoreStep::Connecting,
+        ] {
+            let display = DisplayState::Restoring { step };
+            assert_eq!(
+                close_decision(Some(&display)),
+                close_decision(Some(&DisplayState::ConnectingBlocked)),
+                "{step:?}"
+            );
+        }
+        assert_eq!(
+            close_decision(Some(&DisplayState::WakeCheck)),
+            close_decision(Some(&DisplayState::Connected { server: None }))
+        );
+    }
+
+    #[test]
+    fn wake_check_does_not_start_during_a_restoring() {
+        let mut monitor = restoring_monitor("clean", true);
+        assert!(!monitor.woke());
+        monitor.finish_restore(RestoreOutcome::Connected("nl.hideservers.net".to_owned()));
+        assert!(monitor.woke(), "after the restoring it is the user's connection again");
+    }
+
+    #[test]
+    fn restore_disconnecting_after_a_restored_connection_works_as_usual() {
+        let mut monitor = restoring_monitor("clean", true);
+        monitor.restore_tick(Instant::now(), true, true);
+        monitor.finish_restore(RestoreOutcome::Connected("nl.hideservers.net".to_owned()));
+        assert!(monitor.view().can_disconnect);
+        assert_eq!(monitor.begin_disconnect(false), DisconnectStart::Now);
+    }
+
+    // --- Arrival after connecting (feature 022) ---
+
+    use crate::arrival::Origin;
+
+    /// Starts a connection from "Not connected" as the user would and notes where it was started.
+    fn user_connects(origin: Origin) -> Monitor {
+        let mut monitor = monitor_in("clean", false);
+        assert_eq!(monitor.begin_connect(BERLIN), Some(Start::Connect { was_free: true }));
+        monitor.attempt_from(origin);
+        monitor
+    }
+
+    /// A switch from `NL` to `DE` that the user started from `origin`.
+    fn user_switches(origin: Origin) -> Monitor {
+        let mut monitor = connected_to(NL);
+        assert!(monitor.begin_connect(DE).is_some());
+        monitor.attempt_from(origin);
+        monitor
+    }
+
+    #[test]
+    fn arrival_connect_comes_with_connected_after_the_result() {
+        let mut monitor = user_connects(Origin::Locations);
+        monitor.observe(observed("connecting", None, true));
+        assert_eq!(monitor.arrival(), None);
+        monitor.finish_connect(&ConnectResult::Connected);
+        assert_eq!(monitor.arrival(), None, "not before \"Connected\" is shown");
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), Some((1, Origin::Locations)));
+    }
+
+    #[test]
+    fn arrival_connect_with_connected_shown_before_the_result() {
+        let mut monitor = user_connects(Origin::Locations);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert!(matches!(monitor.display(), Some(DisplayState::Connected { .. })));
+        assert_eq!(monitor.arrival(), None, "the attempt is not over yet");
+        monitor.finish_connect(&ConnectResult::Connected);
+        assert_eq!(monitor.arrival(), Some((1, Origin::Locations)));
+    }
+
+    #[test]
+    fn arrival_connect_from_the_block_counts_like_from_free() {
+        let mut monitor = monitor_in("routed", true);
+        assert_eq!(monitor.begin_connect(BERLIN), Some(Start::Connect { was_free: false }));
+        monitor.attempt_from(Origin::Locations);
+        monitor.finish_connect(&ConnectResult::Connected);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), Some((1, Origin::Locations)));
+    }
+
+    #[test]
+    fn arrival_connect_that_fails_never_arrives() {
+        let failures = [
+            ConnectResult::NotStarted(Error::NotRunning),
+            ConnectResult::Rejected("no".to_owned()),
+            ConnectResult::Untested("1.0".to_owned()),
+            ConnectResult::FailedReleased(Error::NotRunning),
+            ConnectResult::FailedBlocked(Error::NotRunning),
+            ConnectResult::ReleaseFailed(Error::NotRunning),
+        ];
+        for failure in failures {
+            let mut monitor = user_connects(Origin::Locations);
+            monitor.finish_connect(&failure);
+            assert_eq!(monitor.arrival(), None, "{failure:?}");
+            // A later connection from outside is not the attempt of the user.
+            monitor.observe(observed("connected", Some(BERLIN), true));
+            assert_eq!(monitor.arrival(), None, "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn arrival_connect_without_an_origin_never_arrives() {
+        let mut monitor = monitor_in("clean", false);
+        monitor.begin_connect(BERLIN).unwrap();
+        monitor.finish_connect(&ConnectResult::Connected);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_a_connection_from_outside_never_arrives() {
+        let mut monitor = monitor_in("clean", false);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+        // Nor does a note of an origin without an attempt make one.
+        monitor.attempt_from(Origin::Menu);
+        monitor.observe(observed("clean", None, false));
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_disconnecting_during_the_attempt_drops_it() {
+        let mut monitor = user_connects(Origin::Locations);
+        assert_eq!(monitor.begin_disconnect(true), DisconnectStart::Now);
+        monitor.finish_connect(&ConnectResult::Connected);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_unblocking_during_the_attempt_drops_it() {
+        let mut monitor = monitor_in("routed", true);
+        monitor.begin_connect(BERLIN).unwrap();
+        monitor.attempt_from(Origin::Locations);
+        assert!(monitor.ask_unblock());
+        assert!(monitor.confirm_unblock());
+        monitor.finish_connect(&ConnectResult::Connected);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+
+        let mut monitor = monitor_in("routed", true);
+        monitor.begin_connect(BERLIN).unwrap();
+        monitor.attempt_from(Origin::Menu);
+        assert!(monitor.begin_close_unblock());
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_a_note_only_counts_while_an_attempt_runs() {
+        // Blocking, and reconnecting after a change of settings, are not attempts to connect.
+        let mut monitor = monitor_in("clean", false);
+        assert!(monitor.begin_route(true));
+        monitor.attempt_from(Origin::Locations);
+        monitor.finish_route(&RouteResult::Routed);
+        monitor.observe(observed("routed", None, true));
+        monitor.begin_connect(BERLIN).unwrap();
+        monitor.finish_connect(&ConnectResult::Connected);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+
+        let mut monitor = connected_to(NL);
+        assert_eq!(monitor.begin_reapply().as_deref(), Some(NL));
+        monitor.attempt_from(Origin::Menu);
+        assert!(monitor.switch_proceed(Phase::Forward));
+        monitor.finish_switch(&SwitchResult::Switched);
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_two_connections_have_two_numbers_and_their_own_origins() {
+        let mut monitor = user_connects(Origin::Locations);
+        monitor.finish_connect(&ConnectResult::Connected);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), Some((1, Origin::Locations)));
+        assert_eq!(monitor.begin_disconnect(false), DisconnectStart::Now);
+        monitor.finish_disconnect(&Ok(()));
+        monitor.observe(observed("clean", None, false));
+        assert_eq!(
+            monitor.arrival(),
+            Some((1, Origin::Locations)),
+            "an arrival stays until the next"
+        );
+        monitor.begin_connect(BERLIN).unwrap();
+        monitor.attempt_from(Origin::Menu);
+        monitor.finish_connect(&ConnectResult::Connected);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), Some((2, Origin::Menu)));
+    }
+
+    #[test]
+    fn arrival_switch_comes_with_the_new_server() {
+        let mut monitor = user_switches(Origin::Locations);
+        assert!(monitor.switch_proceed(Phase::Forward));
+        assert_eq!(monitor.arrival(), None);
+        monitor.finish_switch(&SwitchResult::Switched);
+        assert_eq!(monitor.arrival(), Some((1, Origin::Locations)));
+        assert_eq!(
+            monitor.display(),
+            Some(&DisplayState::Connected {
+                server: Some(DE.to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn arrival_switch_that_does_not_end_at_the_new_server_never_arrives() {
+        let results = [
+            SwitchResult::Returned(Error::NotRunning),
+            SwitchResult::Refused,
+            SwitchResult::Unreachable,
+            SwitchResult::Rejected("no".to_owned()),
+            SwitchResult::Untested("1.0".to_owned()),
+            SwitchResult::NotStarted(Error::NotRunning),
+            SwitchResult::Stranded(Error::NotRunning),
+            SwitchResult::Unclear(Error::NotRunning),
+            SwitchResult::Stopped(Ok(())),
+        ];
+        for result in results {
+            let mut monitor = user_switches(Origin::Locations);
+            monitor.switch_proceed(Phase::Forward);
+            monitor.finish_switch(&result);
+            assert_eq!(monitor.arrival(), None, "{result:?}");
+            // Even if the display shows "Connected" again, with the previous server.
+            monitor.observe(observed("connected", Some(NL), true));
+            assert_eq!(monitor.arrival(), None, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn arrival_the_way_back_shows_connected_without_an_arrival() {
+        let mut monitor = user_switches(Origin::Locations);
+        monitor.switch_proceed(Phase::Forward);
+        monitor.switch_proceed(Phase::Back);
+        monitor.finish_switch(&SwitchResult::Returned(Error::NotRunning));
+        assert_eq!(
+            monitor.display(),
+            Some(&DisplayState::Connected {
+                server: Some(NL.to_owned())
+            })
+        );
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_reconnecting_after_a_change_of_settings_never_arrives() {
+        let mut monitor = connected_to(NL);
+        monitor.begin_reapply().unwrap();
+        monitor.switch_proceed(Phase::Forward);
+        monitor.finish_switch(&SwitchResult::Switched);
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_giving_up_the_switch_never_arrives() {
+        let mut monitor = user_switches(Origin::Locations);
+        assert!(monitor.abandon_switch(Phrase::raw("already")));
+        assert_eq!(monitor.arrival(), None);
+        monitor.observe(observed("connected", Some(NL), true));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_a_new_target_keeps_the_origin() {
+        let mut monitor = user_switches(Origin::Menu);
+        assert!(monitor.retarget("fr.hideservers.net"));
+        monitor.switch_proceed(Phase::Forward);
+        monitor.finish_switch(&SwitchResult::Switched);
+        assert_eq!(monitor.arrival(), Some((1, Origin::Menu)));
+    }
+
+    #[test]
+    fn arrival_disconnecting_during_a_switch_drops_it() {
+        let mut monitor = user_switches(Origin::Locations);
+        assert_eq!(monitor.begin_disconnect(false), DisconnectStart::Deferred);
+        assert!(!monitor.switch_proceed(Phase::Forward));
+        monitor.finish_switch(&SwitchResult::Switched);
+        monitor.observe(observed("connected", Some(DE), true));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_two_switches_have_two_numbers() {
+        let mut monitor = user_switches(Origin::Locations);
+        monitor.switch_proceed(Phase::Forward);
+        monitor.finish_switch(&SwitchResult::Switched);
+        assert!(monitor.begin_connect(NL).is_some());
+        monitor.attempt_from(Origin::Menu);
+        monitor.switch_proceed(Phase::Forward);
+        monitor.finish_switch(&SwitchResult::Switched);
+        assert_eq!(monitor.arrival(), Some((2, Origin::Menu)));
+    }
+
+    /// A restoring that failed for lack of a network, so that "Try again" is offered.
+    fn failed_restoring() -> Monitor {
+        let mut monitor = restoring_monitor("clean", true);
+        let start = Instant::now();
+        monitor.restore_tick(start + RESTORE_NETWORK_WAIT + Duration::from_secs(1), true, false);
+        assert_eq!(monitor.display(), Some(&DisplayState::Blocked));
+        monitor
+    }
+
+    #[test]
+    fn arrival_try_again_from_the_menu_arrives_when_it_connects() {
+        let mut monitor = failed_restoring();
+        assert!(monitor.retry_restore());
+        monitor.attempt_from(Origin::Menu);
+        assert_eq!(monitor.arrival(), None);
+        monitor.finish_restore(RestoreOutcome::Connected(BERLIN.to_owned()));
+        assert_eq!(monitor.arrival(), Some((1, Origin::Menu)));
+    }
+
+    #[test]
+    fn arrival_try_again_that_fails_never_arrives() {
+        let mut monitor = failed_restoring();
+        assert!(monitor.retry_restore());
+        monitor.attempt_from(Origin::Menu);
+        monitor.finish_restore(RestoreOutcome::Failed(RestoreFailure::NoNetwork));
+        assert_eq!(monitor.arrival(), None);
+        monitor.observe(observed("connected", Some(BERLIN), true));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_try_again_without_an_origin_never_arrives() {
+        // The button on the status card is on the overview already.
+        let mut monitor = failed_restoring();
+        assert!(monitor.retry_restore());
+        monitor.finish_restore(RestoreOutcome::Connected(BERLIN.to_owned()));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_the_restoring_by_itself_never_arrives() {
+        let mut monitor = restoring_monitor("clean", true);
+        // A note of an origin does not apply to a restoring at the start.
+        monitor.attempt_from(Origin::Menu);
+        monitor.finish_restore(RestoreOutcome::Connected(BERLIN.to_owned()));
+        assert_eq!(monitor.arrival(), None);
+
+        let mut monitor = monitor_in("routed", true);
+        assert!(monitor.restore_after_return(Choice::Best, true));
+        monitor.attempt_from(Origin::Menu);
+        monitor.finish_restore(RestoreOutcome::Connected(BERLIN.to_owned()));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    #[test]
+    fn arrival_unblocking_during_a_try_again_drops_it() {
+        let mut monitor = failed_restoring();
+        assert!(monitor.retry_restore());
+        monitor.attempt_from(Origin::Menu);
+        assert!(monitor.ask_unblock());
+        assert!(monitor.confirm_unblock());
+        monitor.finish_restore(RestoreOutcome::Connected(BERLIN.to_owned()));
+        assert_eq!(monitor.arrival(), None);
+    }
+
+    // --- Response time: counter and situation ---
+
+    fn unreachable_monitor(blocked: bool) -> Monitor {
+        let mut monitor = Monitor::new();
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked,
+        });
+        monitor
+    }
+
+    #[test]
+    fn situation_per_display() {
+        use latency::Situation::{Free, Off, Waiting};
+        assert_eq!(Monitor::new().latency_situation(), Waiting, "not known yet");
+        assert_eq!(monitor_in("clean", false).latency_situation(), Free);
+        assert_eq!(monitor_in("routed", false).latency_situation(), Free);
+        assert_eq!(monitor_in("routed", true).latency_situation(), Off, "blocked");
+        assert_eq!(monitor_in("connecting", false).latency_situation(), Off);
+        assert_eq!(monitor_in("disconnecting", false).latency_situation(), Off);
+        assert_eq!(unreachable_monitor(false).latency_situation(), Waiting);
+        assert_eq!(unreachable_monitor(true).latency_situation(), Off, "with a block");
+        let mut denied = Monitor::new();
+        denied.observe(Observation::Failed {
+            error: Error::PermissionDenied,
+            blocked: false,
+        });
+        assert!(matches!(denied.latency_situation(), Waiting | Off));
+    }
+
+    #[test]
+    fn situation_connected_names_host_and_gateway() {
+        let mut monitor = Monitor::new();
+        monitor.observe(Observation::State {
+            state: details_json("connected"),
+            blocked: true,
+        });
+        assert_eq!(
+            monitor.latency_situation(),
+            latency::Situation::Connected {
+                host: "nl.hideservers.net".to_owned(),
+                gateway: Some("10.0.0.1".to_owned()),
+            }
+        );
+        // Without the key the gateway is not known yet.
+        assert_eq!(
+            connected_to_nl().latency_situation(),
+            latency::Situation::Connected {
+                host: "nl.hideservers.net".to_owned(),
+                gateway: None,
+            }
+        );
+        // Connected without a host: no measurement.
+        let mut nameless = Monitor::new();
+        nameless.observe(observed("connected", None, true));
+        assert_eq!(nameless.latency_situation(), latency::Situation::Off);
+    }
+
+    #[test]
+    fn situation_off_during_an_operation_of_its_own() {
+        let mut free = monitor_in("clean", false);
+        assert_eq!(free.latency_situation(), latency::Situation::Free);
+        free.begin_connect("nl.hideservers.net");
+        assert_eq!(free.latency_situation(), latency::Situation::Off);
+        let mut routing = monitor_in("clean", false);
+        assert!(routing.begin_route(true));
+        assert_eq!(routing.latency_situation(), latency::Situation::Off);
+    }
+
+    #[test]
+    fn situation_off_while_a_restoring_is_expected() {
+        let mut monitor = monitor_in("clean", false);
+        monitor.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        assert!(!monitor.network_allowed());
+        assert_eq!(monitor.latency_situation(), latency::Situation::Off);
+        assert!(!monitor.may_probe(monitor.epoch()));
+        let mut waiting = Monitor::new();
+        waiting.expect_restore(Choice::Best, RestoreOrigin::Startup);
+        assert_eq!(waiting.latency_situation(), latency::Situation::Off);
+    }
+
+    /// Every display lands in exactly one situation, and a new variant is noticed here.
+    #[test]
+    fn every_display_has_one_situation() {
+        use latency::Situation::{Free, Off, Waiting};
+        let rows: Vec<(DisplayState, &str)> = vec![
+            (DisplayState::NotConnected, "free"),
+            (DisplayState::Connecting, "off"),
+            (DisplayState::ConnectingBlocked, "off"),
+            (
+                DisplayState::Connected {
+                    server: Some("a.hideservers.net".to_owned()),
+                },
+                "connected",
+            ),
+            (DisplayState::Connected { server: None }, "off"),
+            (DisplayState::Disconnecting, "off"),
+            (
+                DisplayState::Switching {
+                    target: "b".to_owned(),
+                    back: false,
+                },
+                "off",
+            ),
+            (DisplayState::Reapplying { back: false }, "off"),
+            (DisplayState::Blocked, "off"),
+            (DisplayState::ServiceUnreachable, "waiting"),
+            (DisplayState::ServiceUnreachableBlocked, "off"),
+            (DisplayState::NoPermission, "waiting"),
+            (DisplayState::ServiceStarting { blocked: false }, "waiting"),
+            (DisplayState::ServiceStarting { blocked: true }, "off"),
+            (
+                DisplayState::Restoring {
+                    step: RestoreStep::Blocking,
+                },
+                "off",
+            ),
+            (DisplayState::WakeCheck, "off"),
+        ];
+        // The match without a wildcard fails to compile when a variant is added, until the table above has it.
+        for (display, _) in &rows {
+            match display {
+                DisplayState::NotConnected
+                | DisplayState::Connecting
+                | DisplayState::ConnectingBlocked
+                | DisplayState::Connected { .. }
+                | DisplayState::Disconnecting
+                | DisplayState::Switching { .. }
+                | DisplayState::Reapplying { .. }
+                | DisplayState::Blocked
+                | DisplayState::ServiceUnreachable
+                | DisplayState::ServiceUnreachableBlocked
+                | DisplayState::NoPermission
+                | DisplayState::ServiceStarting { .. }
+                | DisplayState::Restoring { .. }
+                | DisplayState::WakeCheck => {}
+            }
+        }
+        for (display, expected) in rows {
+            let mut monitor = Monitor::new();
+            monitor.show(display.clone(), None);
+            let got = match monitor.latency_situation() {
+                Free => "free",
+                Off => "off",
+                Waiting => "waiting",
+                latency::Situation::Connected { .. } => "connected",
+            };
+            assert_eq!(got, expected, "{display:?}");
+        }
+    }
+
+    #[test]
+    fn the_counter_rises_with_every_change_of_kind_or_server() {
+        let mut monitor = Monitor::new();
+        let start = monitor.epoch();
+        monitor.observe(observed("clean", None, false));
+        let free = monitor.epoch();
+        assert!(free > start);
+        monitor.observe(observed("clean", None, false));
+        assert_eq!(monitor.epoch(), free, "the same display keeps it");
+        monitor.observe(observed("connected", Some("a.hideservers.net"), true));
+        let first = monitor.epoch();
+        assert!(first > free, "not connected to connected");
+        monitor.observe(observed("connected", Some("a.hideservers.net"), true));
+        assert_eq!(monitor.epoch(), first, "same server, same display");
+        monitor.observe(observed("connected", Some("b.hideservers.net"), true));
+        let second = monitor.epoch();
+        assert!(second > first, "another server");
+        monitor.observe(observed("routed", None, true));
+        assert!(monitor.epoch() > second, "into the block");
+    }
+
+    #[test]
+    fn a_connection_shown_anew_has_a_new_counter() {
+        // After the check that follows a sleep.
+        let mut monitor = Monitor::new();
+        monitor.observe(connected_with(Some(100), "t1"));
+        let before = monitor.epoch();
+        assert!(monitor.woke());
+        assert!(!monitor.may_probe(before), "nothing is sent during the check");
+        monitor.observe(connected_with(Some(100), "t1"));
+        monitor.observe(connected_with(Some(250), "t1"));
+        assert!(matches!(
+            monitor.latency_situation(),
+            latency::Situation::Connected { .. }
+        ));
+        let after = monitor.epoch();
+        assert!(after > before && monitor.may_probe(after));
+        // After the service was away for a moment.
+        monitor.observe(Observation::Failed {
+            error: Error::NotRunning,
+            blocked: false,
+        });
+        assert_eq!(monitor.latency_situation(), latency::Situation::Waiting);
+        assert!(!monitor.may_probe(after) && !monitor.may_probe(monitor.epoch()));
+        monitor.observe(connected_with(Some(300), "t1"));
+        assert!(monitor.epoch() > after && monitor.may_probe(monitor.epoch()));
+    }
+
+    #[test]
+    fn may_probe_ends_with_any_change() {
+        let mut monitor = monitor_in("clean", false);
+        let epoch = monitor.epoch();
+        assert!(monitor.may_probe(epoch));
+        assert!(!monitor.may_probe(epoch + 1) && !monitor.may_probe(epoch.wrapping_sub(1)));
+        monitor.observe(observed("routed", None, true));
+        assert!(!monitor.may_probe(epoch), "the counter moved");
+        assert!(!monitor.may_probe(monitor.epoch()), "a block does not measure");
+        let mut free = monitor_in("clean", false);
+        let epoch = free.epoch();
+        free.begin_connect("nl.hideservers.net");
+        assert!(!free.may_probe(epoch), "an operation of its own ends it at once");
+        let mut connected = connected_to_nl();
+        assert!(connected.may_probe(connected.epoch()));
+        connected.observe(observed("connected", Some("de.hideservers.net"), true));
+        assert!(connected.may_probe(connected.epoch()));
     }
 }

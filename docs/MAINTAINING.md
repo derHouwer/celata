@@ -29,7 +29,7 @@ Feedback, bug reports and ideas are welcome, see [CONTRIBUTING.md](../CONTRIBUTI
 
 ## The hide.me client
 
-Celata 0.9.1 is tested with version 0.9.14 of the hide.me client. The client does not announce changes of
+Celata 0.10.0 is tested with version 0.9.14 of the hide.me client. The client does not announce changes of
 its control interface, and it silently ignores settings it does not know. Therefore:
 
 - Celata shows a notice when the service reports a version other than the tested one.

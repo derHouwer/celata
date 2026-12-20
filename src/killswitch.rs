@@ -14,7 +14,7 @@ use std::io;
 use serde::Deserialize;
 
 const ROUTING_TABLE: &str = "55555";
-const IP_COMMANDS: [&str; 2] = ["/usr/sbin/ip", "/usr/bin/ip"];
+pub(crate) const IP_COMMANDS: [&str; 2] = ["/usr/sbin/ip", "/usr/bin/ip"];
 /// Largest output of `ip` that is read. The table of the service has only a few entries.
 const MAX_OUTPUT: u64 = 1024 * 1024;
 
@@ -39,6 +39,31 @@ fn read_routes(ipv6: bool) -> io::Result<String> {
     let family: &[&str] = if ipv6 { &["-6"] } else { &[] };
     let args = [family, &["-j", "route", "show", "table", ROUTING_TABLE]].concat();
     crate::process::run(&IP_COMMANDS, &args, MAX_OUTPUT)
+}
+
+/// Are the blocking routes set, for a check that must not send anything while they are? `ip` answers with an error
+/// (exit status 2, "FIB table does not exist") while the table of the service does not exist, which is the normal
+/// state without a block or a connection: there are no blocking routes then. An error of another kind (no `ip`, an
+/// unreadable output) stays an error, so that the caller does not take it for "free".
+pub fn is_blocked_known() -> io::Result<bool> {
+    let reads = [false, true].map(read_routes);
+    blocked_from(reads)
+}
+
+/// The decision of [`is_blocked_known`] from the two reads (IPv4, IPv6).
+fn blocked_from(reads: [io::Result<String>; 2]) -> io::Result<bool> {
+    let mut blocked = false;
+    for read in reads {
+        match read {
+            Ok(output) => {
+                blocked |= routes_block_internet(&output).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            }
+            // The program ran and reported an error: the table does not exist.
+            Err(error) if error.kind() == io::ErrorKind::Other => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(blocked)
 }
 
 /// Checks whether the blocking routes are currently set.
@@ -85,5 +110,31 @@ mod tests {
     #[test]
     fn unlesbare_ausgabe_ist_ein_fehler() {
         assert!(routes_block_internet("kein json").is_err());
+    }
+
+    fn missing_table() -> io::Result<String> {
+        Err(io::Error::other("the program reported an error"))
+    }
+
+    #[test]
+    fn a_missing_table_is_no_block_but_a_missing_program_is_unknown() {
+        let empty = || Ok(String::new());
+        assert!(!blocked_from([missing_table(), missing_table()]).unwrap());
+        assert!(!blocked_from([empty(), empty()]).unwrap());
+        assert!(!blocked_from([missing_table(), empty()]).unwrap());
+        // A block in either family counts, also next to a table that does not exist.
+        let block = || Ok(LOOPBACK_V4.to_owned());
+        assert!(blocked_from([block(), missing_table()]).unwrap());
+        assert!(blocked_from([missing_table(), block()]).unwrap());
+        // No program, no permission, an unreadable output: not known, never "free".
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+        ] {
+            assert!(blocked_from([Err(kind.into()), empty()]).is_err(), "{kind:?}");
+            assert!(blocked_from([empty(), Err(kind.into())]).is_err(), "{kind:?}");
+        }
+        assert!(blocked_from([Ok("not json".to_owned()), empty()]).is_err());
     }
 }

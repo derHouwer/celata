@@ -85,7 +85,7 @@ pub fn render(state: StateColor) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
 pub fn short_state(view: &StatusView, countries: &[Country], language: Language) -> String {
     // While connecting the target is named like during a switch (feature 013).
     let Some(target) = view.switch_target.as_ref().or(view.connect_target.as_ref()) else {
-        return i18n::text(language, view.message.title).to_owned();
+        return i18n::text(language, look::short_title(view.message.title)).to_owned();
     };
     // Streaming servers as in the sidebar ("Streaming Japan"), other servers with their location.
     let location = streaming::describe_host(target)

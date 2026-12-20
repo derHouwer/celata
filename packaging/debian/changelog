@@ -1,3 +1,16 @@
+celata (0.10.0-1) unstable; urgency=medium
+
+  * Restore the connection after a restart when Start at login and the kill
+    switch are on
+  * Show the response time of a single location
+  * Show the running version in the sidebar
+  * Show a check mark at the connected location in the tray menu
+  * Show the overview after connecting or switching from the location list or
+    the tray menu
+  * Update serde_json and replace yanked crate versions
+
+ -- derHouwer <355941224+derHouwer@users.noreply.github.com>  Sun, 20 Dec 2026 12:00:00 +0100
+
 celata (0.9.1-1) unstable; urgency=medium
 
   * New button "Hide to system tray" removes the window and its entry in the

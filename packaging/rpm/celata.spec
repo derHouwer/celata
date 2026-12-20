@@ -4,7 +4,7 @@
 # Builds Celata without network access against the vendored crates (Source1), see docs/packaging.md.
 
 Name:           celata
-Version:        0.9.1
+Version:        0.10.0
 # No distribution tag: one package serves every supported Fedora release. It is built on the oldest of them
 # (Fedora 44). Its automatic dependencies name the libraries by their stable sonames, so dnf refuses to
 # install it on a system where one is missing instead of installing a broken program.
@@ -103,6 +103,13 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.derhouwer.c
 %{_metainfodir}/io.github.derhouwer.celata.metainfo.xml
 
 %changelog
+* Sun Dec 20 2026 derHouwer <355941224+derHouwer@users.noreply.github.com> - 0.10.0-1
+- Restore the connection after a restart when Start at login and the kill switch are on
+- Show the response time of a single location
+- Show the running version in the sidebar
+- Show a check mark at the connected location in the tray menu
+- Show the overview after connecting or switching from the location list or the tray menu
+- Update serde_json and replace yanked crate versions
 * Fri Dec 04 2026 derHouwer <355941224+derHouwer@users.noreply.github.com> - 0.9.1-1
 - New button "Hide to system tray" removes the window and its entry in the task bar
 - Closing while the internet is blocked offers to unblock it

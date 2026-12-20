@@ -99,7 +99,7 @@ switch can block your connection.
 
 ## What the author's own review found
 
-The review of version 0.8.1 is described first, the reviews of the changes in versions 0.9.0 and 0.9.1 after it.
+The review of version 0.8.1 is described first, the reviews of the changes in versions 0.9.0, 0.9.1 and 0.10.0 after it.
 
 All hand-written code of version 0.8.1 was reviewed file by file from three angles: clean code, outdated
 elements, and security. The review was done by the author with automated tools and an AI assistant.
@@ -184,6 +184,22 @@ Result: no finding. The block is lifted only by the explicit answer "Unblock int
 against the state at that moment, and Celata ends only if lifting succeeds. The button hides the window only while
 the icon in the system tray is there. The new crates come from crates.io through Slint. The exceptions for
 `cargo audit` and `cargo deny` were checked again: unchanged, none reports a vulnerability.
+
+### The review of version 0.10.0
+
+The changes since 0.9.1 were reviewed for security, again with automated tools and an AI assistant: the protection
+after a restart (`src/protection.rs`, `src/netready.rs`, `src/wake.rs` and `restore_flow` in `src/main.rs`); the
+response time measurement (`src/probe.rs`, `src/latency.rs`); and the updated third-party libraries (`Cargo.lock`).
+
+Result: no finding. The remembered choice is a small file of the user (mode 0600, written atomically, at most 4096
+bytes read, the host checked for its form, never sent to the service); an unreadable file counts as no protection.
+Celata connects on its own only with "Start at login" and the kill switch on, and only after the block stands; until
+then it sends nothing of its own, and the list of locations comes from the stored copy. Disconnecting, unblocking
+(window, menu, `celata --unblock`) and switching either setting off remove the file before the service is called.
+The measurement sends at most three connection requests without data, checks before each one that it may still
+send, and never goes to the public address of the connected server. One note without need to act: the name of the
+location is looked up before the first check of the block; the block would drop the request anyway. No new crate;
+the exceptions for `cargo audit` and `cargo deny` are unchanged.
 
 ## How to report findings
 

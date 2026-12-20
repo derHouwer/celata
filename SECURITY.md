@@ -50,6 +50,15 @@ Out of scope:
 - **Network access of Celata itself** is limited to public lists of hide.me over HTTPS (the server list)
   and to name lookups of server names. Celata contains no telemetry and never contacts the donation page; the
   donation button only hands a fixed link to your browser.
+- **The response time of a location** is measured with at most three TCP connection requests per measurement,
+  one after the other, each closed at once without sending any data. Without a connection they go to the
+  service port of the location you picked in a list (432 by default), after one name lookup by the system;
+  with a connection they go to port 53 of the peer inside the tunnel, never to the public address of the
+  server. A measurement starts only after you picked a single location, after connecting and a few other
+  moments described in [docs/usage.md](docs/usage.md); there is no continuous measurement. Before every
+  request Celata checks that it still may send: the display has not changed, the internet is not blocked and,
+  with a connection, the way to the peer leads over the tunnel. Nothing is sent to third parties, nothing is
+  stored and nothing is logged.
 - **Favorite locations** are stored as host names in the local settings file (mode `0600`) and are never
   sent to the service or the network.
 - **The icon in the system tray** shows the state and its hover text names it, for example "Celata –
@@ -104,6 +113,10 @@ described in [docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md).
 
 The changes in version 0.9.1 have been through such a review as well: the question on closing that can lift a
 block of the internet, showing and hiding the window, and the third-party libraries that came with Slint 1.19.1.
+
+The changes in version 0.10.0 have been through such a review as well: the protection after a restart (the file
+with the remembered choice, blocking, waiting for a network and connecting on its own), the response time
+measurement and the third-party libraries that were updated.
 
 Every change is checked with `cargo test`, `cargo clippy`, `cargo fmt --check`, `cargo audit` and
 `cargo deny`. Hand-written code forbids `unsafe`.

@@ -13,13 +13,17 @@
 - **X11 is untested.** Celata starts in an X11 session, but nothing beyond that has been checked. The tray
   menu and notifications were checked with version 0.9.0 as an X11 window under XWayland in a Wayland session,
   not in a real X11 session. The way the window comes to the front since 0.9.1 has not been checked there.
-- **No check marks in the tray menu.** The system tray does not show check marks from Celata, so the
-  connected location carries the sign ✓ in front of its name.
+- **Check marks in the tray menu.** The connected location carries the check mark of your desktop. A continent
+  is a submenu and cannot carry one, so its name keeps the sign ✓ in front. Other desktops may draw the check
+  mark differently or not at all; then only the continent is marked.
 - **The tray menu and notifications can be read** by every program of your session, including your favorites.
   They never contain server names or addresses.
 - **A window opened anew.** Under Wayland a program cannot raise its own window. To bring a covered or
   minimized window to the front, Celata closes and opens it again; the desktop may place it elsewhere, and
   tiling, "keep above" and the assignment to a virtual desktop are lost.
+- **The response time is a snapshot.** It is the value of three small requests, shown for a single location. There
+  is none for "Best location" and "Automatic", and while connected only for the location you are connected to.
+  Some locations do not answer the request ("No answer") although connecting works.
 - **Limited testing.** See [Status and tested systems](status.md).
 - **The DNS hint is a hint.** It does not measure a leak and does not recognize every setup. No hint does
   not mean that your lookups are safe.

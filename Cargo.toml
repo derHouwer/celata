@@ -3,7 +3,7 @@ members = ["crates/celata-ui"]
 
 # The one place that defines the version of Celata. Both packages inherit it.
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
@@ -73,7 +73,7 @@ path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 slint.workspace = true
 celata-ui = { path = "crates/celata-ui" }
 ureq = "3.5.2"

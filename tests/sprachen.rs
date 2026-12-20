@@ -451,7 +451,7 @@ fn kuerzen_nur_an_freigegebenen_stellen() {
 }
 
 /// Narrow places of the user interface with a maximum length in every language.
-const LIMITS: [(&str, usize); 8] = [
+const LIMITS: [(&str, usize); 9] = [
     ("Overview", 16),
     ("Locations", 16),
     ("Settings", 16),
@@ -460,6 +460,8 @@ const LIMITS: [(&str, usize); 8] = [
     ("Disconnect and close", 32),
     ("Cancel", 32),
     ("Unblock internet", 32),
+    // The link at the bottom of the sidebar has 140 pixels; it wraps instead of being cut.
+    ("Update available", 22),
 ];
 
 #[test]
@@ -493,7 +495,7 @@ fn laengengrenzen_enger_stellen() {
 /// titles of states that stand in the sidebar and the state line of the menu (feature 015; the limit is the
 /// longest title that already fitted, the German `StateServiceUnreachableBlockedTitle`).
 /// Placeholders count with a typical value ("0.9.0"), notifications without the value.
-const RUST_LIMITS: [(Key, usize); 40] = [
+const RUST_LIMITS: [(Key, usize); 41] = [
     (Key::StateServiceUnreachableBlockedTitle, 42),
     (Key::StateServiceStartingTitle, 42),
     (Key::StateServiceStartingBlockedTitle, 42),
@@ -534,6 +536,8 @@ const RUST_LIMITS: [(Key, usize); 40] = [
     (Key::NotifyUnblocked, 80),
     (Key::NotifyActionFailed, 80),
     (Key::SettingsAutostartFailed, 80),
+    // The response time in the card "Location" and in the rows of the list (feature 025).
+    (Key::LatencyNoAnswer, 14),
 ];
 
 #[test]

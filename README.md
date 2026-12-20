@@ -54,7 +54,7 @@ All features, the tray menu and the settings of Celata itself: [Using Celata](do
 - A hide.me account
 - The [hide.me command-line client](https://github.com/eventure/hide.client.linux), version 0.9.14, installed
   and provided with an Access-Token as described in its README. Celata does not include the client. Celata
-  0.9.1 is tested with this version only and warns if the service reports another one.
+  0.10.0 is tested with this version only and warns if the service reports another one.
 
 Celata has been used day to day on one system only; on the others it has been installed and started, but not
 used with a real VPN connection. See [Status and tested systems](docs/status.md).
@@ -94,8 +94,8 @@ Download the file for your system and `SHA256SUMS` as above and check them. Inst
 the service, never connects, and adds no user to any group.
 
 ```bash
-sudo apt install ./celata_0.9.1-1_amd64.deb     # Debian 13, Ubuntu 24.04 or newer, Linux Mint 22
-sudo dnf install ./celata-0.9.1-1.x86_64.rpm    # Fedora 44 and 45 (one package for both)
+sudo apt install ./celata_0.10.0-1_amd64.deb     # Debian 13, Ubuntu 24.04 or newer, Linux Mint 22
+sudo dnf install ./celata-0.10.0-1.x86_64.rpm    # Fedora 44 and 45 (one package for both)
 ```
 
 `dnf` warns that it skipped the OpenPGP checks. That is expected: the package is not signed, which is why the
@@ -121,7 +121,8 @@ sudo usermod -aG celata "$USER"
 ```
 
 Now start Celata from the application menu or with `celata`. It starts the hide.me service itself when needed
-and never connects on its own. More: [The service](docs/usage.md#the-service).
+and connects on its own only to restore a connection after a restart ([how](docs/usage.md#protection-after-a-restart)).
+More: [The service](docs/usage.md#the-service).
 
 Without `sudo`, run it in a root shell (`su -`) without the word `sudo`, with your user name instead of `"$USER"`.
 
@@ -179,10 +180,6 @@ Celata is free software, licensed under the GNU General Public License, version 
 
 Celata contains no code, logos or graphics of hide.me. "hide.me" is the name of a product of its owner and
 is used here only to say what Celata works with.
-
-> **Documentation rule:** The README and the release notes stay short. New information goes into separate
-> documents such as `docs/` unless it is essential for getting started or using Celata. With every change,
-> first check whether existing content can be shortened before adding new content.
 
 ## Support
 

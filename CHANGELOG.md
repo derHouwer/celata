@@ -5,6 +5,44 @@ All notable changes to Celata are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and Celata adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-20
+
+Celata restores your protection after a restart, shows how fast a location answers, and puts the version in the
+sidebar.
+
+**Behavior change:** Celata now connects on its own in one case. If "Start at login" and the kill switch are on
+and you were connected when you last used Celata, it blocks the internet at the next login and connects again.
+Disconnecting or unblocking the internet ends this. See [Protection after a
+restart](docs/usage.md#protection-after-a-restart).
+
+### Added
+
+- Protection after a restart: the overview shows "Blocking internet …", "Waiting for network …" and "Restoring
+  connection …"; if it fails, the internet stays blocked and the status card tells why, with "Try again" and
+  "Choose another location". `celata --unblock` also ends it.
+- After sleep, "Checking connection after sleep …" until the tunnel carries traffic again.
+- The response time of a single location in milliseconds, in the card "Location" and in the row of the list. Celata
+  measures it itself with at most three small requests, only at a few moments, never while the internet is blocked.
+- The running version at the bottom of the sidebar, with "Update available" under it when a newer release is found.
+- A real check mark at the connected location in the menu at the icon in the system tray.
+
+### Changed
+
+- After you connect or switch from "Locations" or from the menu at the icon, the window shows the overview. If you
+  moved to another page meanwhile, it stays there; a hidden window stays hidden.
+- The hint "Celata … is available" in the overview is gone; the sidebar and the menu at the icon show it.
+- The button "Hide to system tray" appears only while "Keep running after closing" is off, because the X does the
+  same then.
+- Updated the third-party libraries to their latest compatible versions.
+
+### Fixed
+
+- Updated serde_json to fix three security advisories.
+- Replaced yanked crate versions: serde 1.0.229 to 1.0.230, serde_core 1.0.229 to 1.0.230, serde_derive
+  1.0.229 to 1.0.230, owned_ttf_parser 0.25.1 to 0.25.3, ab_glyph 0.2.32 to 0.2.33.
+
+[Compare with 0.9.1](https://github.com/derHouwer/celata/compare/v0.9.1...v0.10.0)
+
 ## [0.9.1] - 2026-12-04
 
 Hide Celata in the system tray with one click, lift a block of the internet while closing, and find the window
@@ -113,9 +151,3 @@ First public version.
 - Packages for Debian/Ubuntu and Fedora and a `PKGBUILD` for Arch Linux. They install the service unit
   (not started, not enabled) and create the group `celata`.
 - Optional donation hint, which can be turned off in the settings.
-
----
-
-> **Documentation rule:** The README and the release notes stay short. New information goes into separate
-> documents such as `docs/` unless it is essential for getting started or using Celata. With every change,
-> first check whether existing content can be shortened before adding new content.

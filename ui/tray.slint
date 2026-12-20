@@ -9,8 +9,11 @@
 // neither `Theme` nor `@tr` reach it. The built-in properties `icon` and `tooltip` are not visible from Rust,
 // hence the two properties that feed them. `visible` is switched with `show()` and `hide()`.
 //
-// Slint 1.19 passes `checked` to the system tray only for entries with `checkable: true`. Celata sets only
-// `checked` and keeps "✓ " in the text, which Rust puts in front of the connected location.
+// Slint 1.19 passes `checked` to the system tray only for entries with `checkable: true`, and an entry that is
+// `checkable` but not checked shows an empty box. So only the connected location is `checkable`; every other
+// entry is a plain entry. The continent is a submenu, which carries no check mark: its text keeps "✓ " (Rust puts
+// it in front). The favourites set neither. Rust hands the locations over twice in a row after a change
+// (empty, then full), because the desktop decides only when it creates an entry whether it can carry a mark.
 
 // A location: favourite, place of a country, streaming server.
 export struct TrayPlace {
@@ -60,6 +63,8 @@ export component CelataTray inherits SystemTrayIcon {
     in property <bool> best-enabled;
     in property <bool> side-shown;
     in property <string> side-label;
+    // Empty: no entry "Try again" (only after restoring failed).
+    in property <string> retry-label;
     in property <string> favorites-label;
     in property <[TrayPlace]> favorites;
     in property <string> no-favorites-label;
@@ -88,6 +93,7 @@ export component CelataTray inherits SystemTrayIcon {
     callback main-action();
     callback connect-best();
     callback side-action();
+    callback retry();
     // A location; "best" for "Best location".
     callback choose(string);
     callback toggle-favorite();
@@ -126,6 +132,12 @@ export component CelataTray inherits SystemTrayIcon {
             title: root.side-label;
             activated => {
                 root.side-action();
+            }
+        }
+        if root.retry-label != "": MenuItem {
+            title: root.retry-label;
+            activated => {
+                root.retry();
             }
         }
         MenuSeparator { }
@@ -169,6 +181,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[0].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -179,6 +192,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -188,6 +202,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[1].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -198,6 +213,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -207,6 +223,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[2].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -217,6 +234,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -226,6 +244,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[3].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -236,6 +255,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -245,6 +265,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[4].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -255,6 +276,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -264,6 +286,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[5].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -274,6 +297,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -283,6 +307,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[6].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -293,6 +318,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -302,6 +328,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[7].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -312,6 +339,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -321,6 +349,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[8].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -331,6 +360,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -340,6 +370,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[9].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -350,6 +381,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -359,6 +391,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[10].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -369,6 +402,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -378,6 +412,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for c in k.slots[11].singles: MenuItem {
                     title: c.label;
                     enabled: c.enabled;
+                    checkable: c.current;
                     checked: c.current;
                     activated => {
                         root.choose(c.host);
@@ -388,6 +423,7 @@ export component CelataTray inherits SystemTrayIcon {
                     for p in c.places: MenuItem {
                         title: p.label;
                         enabled: p.enabled;
+                        checkable: p.current;
                         checked: p.current;
                         activated => {
                             root.choose(p.host);
@@ -400,6 +436,7 @@ export component CelataTray inherits SystemTrayIcon {
                 for s in root.streaming: MenuItem {
                     title: s.label;
                     enabled: s.enabled;
+                    checkable: s.current;
                     checked: s.current;
                     activated => {
                         root.choose(s.host);

@@ -44,6 +44,10 @@ component ServerList inherits VerticalLayout {
     // While connected: switching to a server other than the connected one is possible
     in property <bool> can-switch;
     in property <string> connected-host;
+    // Response time of the location `latency-host`; empty text: nothing to show
+    in property <string> latency-host;
+    in property <string> latency-text;
+    in property <string> latency-spoken;
     // Show "No results" if the list is empty
     in property <bool> show-empty;
     in-out property <string> selected-host;
@@ -75,6 +79,13 @@ component ServerList inherits VerticalLayout {
             property <bool> plain: row.kind == "heading" || row.kind == "missing" || row.kind == "loading";
             property <bool> unavailable: row.kind == "missing" || row.kind == "loading";
             property <bool> connected: (row.host != "" && row.host == root.connected-host) || row.holds-connected;
+            // The response time of this location stands here (feature 025). It lies over the row, outside the
+            // layout, so that nothing moves with or without a value.
+            property <bool> latency-shown: row.kind != "heading" && row.host != "" && root.latency-text != ""
+                && row.host == root.latency-host;
+            // "free" and "Connected" always stand in the height of the first text line; the value goes below them.
+            property <bool> has-badge: row.free || line.connected;
+            property <bool> two-lines: row.kind != "child" && row.place != "";
             height: 52px;
             background: line.plain
                 ? Theme.card
@@ -190,16 +201,21 @@ component ServerList inherits VerticalLayout {
                         horizontal-stretch: 1;
                     }
 
-                    if row.free: Text {
-                        text: @tr("free");
-                        font-size: 12px;
-                        color: Theme.free-text;
+                    if row.free: VerticalLayout {
+                        alignment: start;
+                        padding-top: 9px;
                         horizontal-stretch: 0;
-                        vertical-alignment: center;
+
+                        Text {
+                            text: @tr("free");
+                            font-size: 12px;
+                            color: Theme.free-text;
+                        }
                     }
 
                     if line.connected: VerticalLayout {
-                        alignment: center;
+                        alignment: start;
+                        padding-top: 8px;
                         horizontal-stretch: 0;
 
                         Rectangle {
@@ -230,6 +246,19 @@ component ServerList inherits VerticalLayout {
                         }
                     }
                 }
+
+                // Response time: right before the star (28px wide, 12px spacing, 8px edge), in the height of the
+                // second text line; a row of an unfolded place without badges has one line and shows it centred.
+                if line.latency-shown: Text {
+                    text: root.latency-text;
+                    font-size: Theme.place;
+                    color: Theme.text-soft;
+                    wrap: no-wrap;
+                    x: parent.width - 8px - (row.star-host != "" ? 40px : 0px) - self.width;
+                    y: line.two-lines || line.has-badge ? 27px : (parent.height - self.height) / 2;
+                    accessible-role: text;
+                    accessible-label: root.latency-spoken;
+                }
             }
         }
     }
@@ -246,6 +275,9 @@ export component LocationsView inherits VerticalLayout {
     in property <bool> can-disconnect;
     in property <bool> can-switch;
     in property <string> connected-host;
+    in property <string> latency-host;
+    in property <string> latency-text;
+    in property <string> latency-spoken;
     in property <bool> switching;
     in-out property <string> search-text;
     in-out property <string> selected-host;
@@ -339,6 +371,9 @@ export component LocationsView inherits VerticalLayout {
                     can-connect: root.can-connect;
                     can-switch: root.can-switch;
                     connected-host: root.connected-host;
+                    latency-host: root.latency-host;
+                    latency-text: root.latency-text;
+                    latency-spoken: root.latency-spoken;
                     show-empty: root.list-state == "ready";
                     selected-host <=> root.selected-host;
                     selected-name <=> root.selected-name;
@@ -376,6 +411,9 @@ export component LocationsView inherits VerticalLayout {
                     can-connect: root.can-connect;
                     can-switch: root.can-switch;
                     connected-host: root.connected-host;
+                    latency-host: root.latency-host;
+                    latency-text: root.latency-text;
+                    latency-spoken: root.latency-spoken;
                     show-empty: true;
                     selected-host <=> root.selected-host;
                     selected-name <=> root.selected-name;

@@ -406,7 +406,7 @@ pub(super) fn text(key: Key) -> &'static str {
 
         // --- Command line (cli.rs, unblock.rs, feature 014) ---
         Key::CliHelp => {
-            "Usage: celata [OPTION]\n\nWithout an option, Celata opens its window.\n\n  --version      Print the version.\n  --unblock      Unblock the internet without opening the window.\n  --polkit-rule  Print the rule that lets members of the group celata start the service.\n  --help         Show this help."
+            "Usage: celata [OPTION]\n\nWithout an option, Celata opens its window.\n\n  --version      Print the version.\n  --unblock      Unblock the internet without opening the window. This also ends the protection after a restart.\n  --polkit-rule  Print the rule that lets members of the group celata start the service.\n  --help         Show this help."
         }
         Key::CliUnknown => "Unknown option: {0}. See celata --help.",
         Key::CliFreed => "Internet unblocked.",
@@ -446,7 +446,46 @@ pub(super) fn text(key: Key) -> &'static str {
             "The internet is blocked. The setup guide opens once the block is lifted or a VPN connection exists."
         }
         Key::StartFailedTitle => "Service does not start",
-        // END OF KEYS (marker: add new texts before this line)
+        Key::StateRestoringBlockingTitle => "Blocking internet …",
+        Key::StateRestoringBlockingText => "Celata is blocking the internet before it restores your VPN connection.",
+        Key::StateRestoringNetworkTitle => "Waiting for network\u{a0}…",
+        Key::StateRestoringNetworkText => {
+            "The internet is blocked. Celata connects as soon as a network is ready (at most 60 seconds)."
+        }
+        Key::StateRestoringTitle => "Restoring connection\u{a0}…",
+        Key::StateRestoringText => "The internet is blocked until the VPN connection is restored.",
+        Key::StateWakeCheckTitle => "Checking connection after sleep\u{a0}…",
+        Key::StateWakeCheckText => {
+            "After sleep, Celata checks whether the VPN tunnel carries traffic again. Until then, the internet \
+             may not work."
+        }
+        Key::StateWakeCheckShort => "Checking connection\u{a0}…",
+        Key::RestoreFailedNoNetwork => "No network found within 60 seconds.",
+        Key::RestoreFailedNoList => "“Best location” needs the server list, and none is stored.",
+        Key::RestoreFailedChoiceGone => "The last location is no longer available.",
+        Key::RestoreFailedConnect => "Could not restore the connection: {0}",
+        Key::RestoreFailedBlock => "Could not block the internet. Your connection is not protected.",
+        Key::RestoreBlockTimeout => "The block did not appear within 10 seconds.",
+        Key::RestoreUnprotected => "The internet is not protected.",
+        Key::RestoreRetryButton => "Try again",
+        Key::RestoreChooseButton => "Choose another location",
+        Key::NotifyRestoreStarted => "Restoring your VPN connection. The internet is blocked until then.",
+        Key::NotifyRestored => "VPN connection restored: {0}.",
+        Key::NotifyRestoreFailed => "Could not restore the VPN connection. The internet stays blocked.",
+        Key::NotifyRestoreImpossible => "Could not block the internet. Your connection is not protected.",
+        Key::CliProtectionEnded => "Protection after restart ended.",
+        Key::CliProtectionFailed => "Protection after restart could not be ended. {0}",
+        Key::SettingsAutostartOnNote => {
+            "If you were connected and did not disconnect, Celata blocks the internet and restores the \
+             connection. Protection starts only when you log in: before that, the internet is open. Needs “Kill \
+             switch”. “Disconnect” or “Unblock internet” ends it."
+        }
+        Key::SettingsAutostartOffNote => "A connection is not restored after a restart.",
+        Key::SettingsKillSwitchOffNote => {
+            "Without the kill switch, Celata cannot restore a connection after a restart."
+        }
+        Key::LatencyNoAnswer => "No answer",
+        Key::LatencySpoken => "Response time: {0}", // END OF KEYS (marker: add new texts before this line)
     }
 }
 

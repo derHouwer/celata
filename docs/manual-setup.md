@@ -85,7 +85,8 @@ rule.)
 A rule for polkit lets members of the group `celata` start this one service without a password, in a session
 directly at this computer. Nothing else: stopping, restarting, enabling or disabling it still needs `sudo`.
 With the rule Celata starts the service by itself when it is not running, at every start of Celata and when you
-connect after the service was stopped. Celata never connects by itself.
+connect after the service was stopped. Celata connects by itself only to restore a connection after a restart
+([Protection after a restart](usage.md#protection-after-a-restart)).
 
 ```bash
 sudo install -m 0644 packaging/polkit/49-celata.rules /etc/polkit-1/rules.d/49-celata.rules
@@ -131,7 +132,7 @@ instead, enable it once:
 sudo systemctl enable --now celata-hide.me.service
 ```
 
-Either way the service only waits for Celata. It never connects on its own. To undo the second command:
+Either way the service only waits for Celata. It does not connect on its own. To undo the second command:
 `sudo systemctl disable --now celata-hide.me.service`.
 
 ## 6. Check the result

@@ -121,7 +121,10 @@ pub fn is_blocked(display: Option<&DisplayState>) -> bool {
         return false;
     };
     match display {
-        DisplayState::Blocked | DisplayState::ConnectingBlocked | DisplayState::ServiceUnreachableBlocked => true,
+        DisplayState::Blocked
+        | DisplayState::ConnectingBlocked
+        | DisplayState::ServiceUnreachableBlocked
+        | DisplayState::Restoring { .. } => true,
         DisplayState::ServiceStarting { blocked } => *blocked,
         DisplayState::NotConnected
         | DisplayState::Connecting
@@ -129,6 +132,7 @@ pub fn is_blocked(display: Option<&DisplayState>) -> bool {
         | DisplayState::Disconnecting
         | DisplayState::Switching { .. }
         | DisplayState::Reapplying { .. }
+        | DisplayState::WakeCheck
         | DisplayState::ServiceUnreachable
         | DisplayState::NoPermission => false,
     }

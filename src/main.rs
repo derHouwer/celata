@@ -33,6 +33,7 @@ use celata::instance::{self, Claim};
 use celata::look::{self, ConnectWish, MainButton, MenuAction, MenuDecision, StateColor};
 use celata::notify;
 use celata::presence::{self, TrayPresence};
+use celata::protection::{self, AtStart};
 use celata::servers::{self, Country, Source};
 use celata::settings::Class;
 use celata::settings::{
@@ -40,13 +41,16 @@ use celata::settings::{
     PendingChange, Settings,
 };
 use celata::state::{
-    self, CloseAction, CloseDecision, CloseDialog, DisconnectStart, DisplayState, Monitor, ROUTE_HINT, ReapplyGate,
-    Start, StartButton, StatusView, UNBLOCK_WARNING, UnblockEnd, reapply_notice, run_connect, run_disconnect,
-    run_route, run_unblock,
+    self, CloseAction, CloseDecision, CloseDialog, ConnectResult, DisconnectStart, DisplayState, Monitor, ROUTE_HINT,
+    ReapplyGate, RestoreEnd, RestoreFailure, RestoreJob, RestoreOrigin, RestoreOutcome, RestoreStep, RestoreTick,
+    RouteResult, Start, StartButton, StatusView, UNBLOCK_WARNING, UnblockEnd, reapply_notice, run_connect,
+    run_disconnect, run_route, run_unblock,
 };
 use celata::streaming::{self, Check};
 use celata::switch::{self, SwitchResult, Target};
-use celata::{about, cli, dnsleak, flags, killswitch, trayicon, unit, update, zone};
+use celata::{
+    about, arrival, cli, dnsleak, flags, killswitch, latency, netready, probe, trayicon, unit, update, wake, zone,
+};
 use celata_ui::{
     CategoryRow, CelataTray, ConfirmRow, DetailsRow, DonationTexts, FavoriteItem, HintRow, LocationItem, MainWindow,
     SettingsErrors, SettingsForm, TrayContinent, TrayCountry, TrayPlace, TraySlot,
@@ -94,12 +98,19 @@ struct Pick {
     /// `None`: the user chose the location. Otherwise "Best location" chose `host`, and these are the further
     /// candidates (at most `best::MAX_TRIES` − 1) for the check of names during a switch.
     best: Option<Vec<String>>,
+    /// Where the user started the attempt, if it counts for the move to the overview. It travels through the
+    /// question before a rebuild.
+    origin: Option<arrival::Origin>,
 }
 
 impl Pick {
     /// A location the user chose.
-    fn own(host: String) -> Self {
-        Self { host, best: None }
+    fn own(host: String, origin: Option<arrival::Origin>) -> Self {
+        Self {
+            host,
+            best: None,
+            origin,
+        }
     }
 
     fn via_best(&self) -> bool {
@@ -134,6 +145,9 @@ struct Shared {
     last_shown: Arc<Mutex<notify::Shown>>,
     /// State of the location list that lasts only for this session.
     session: Arc<Mutex<Session>>,
+    /// When to measure the response time of a location, and the value (feature 025). Never held together with the
+    /// monitor and never during a request.
+    latency: Arc<Mutex<latency::Tracker>>,
 }
 
 /// State of the location list for this session only; never stored.
@@ -145,6 +159,11 @@ struct Session {
     failed_derived: BTreeSet<String>,
     /// What "Best location" chose and which of its hosts failed (feature 013); never stored.
     best: best::Memory,
+    /// "Free only" is on in the list of locations; "Best location" respects it when it connects.
+    free_only: bool,
+    /// How the current connection was chosen (own location or "Best location"), for remembering it later when
+    /// "Start at login" or "Kill switch" is turned on while connected.
+    chosen: Option<(bool, String)>,
 }
 
 /// The models of the three location lists. The same models stay for the whole run and only the rows that
@@ -321,6 +340,8 @@ fn connect_tray_menu(tray: &CelataTray, shared: &Shared) {
     let menu = shared.clone();
     tray.on_side_action(move || menu_choice(&menu, &MenuAction::Side));
     let menu = shared.clone();
+    tray.on_retry(move || menu_choice(&menu, &MenuAction::Retry));
+    let menu = shared.clone();
     tray.on_choose(move |host| menu_choice(&menu, &MenuAction::Choose(host.to_string())));
     let menu = shared.clone();
     tray.on_toggle_favorite(move || menu_choice(&menu, &MenuAction::ToggleFavorite));
@@ -335,18 +356,30 @@ fn connect_tray_menu(tray: &CelataTray, shared: &Shared) {
 thread_local! {
     /// Menu last handed to the tray icon, with the language of its fixed texts; set again only on a change.
     static LAST_MENU: RefCell<Option<(Language, look::TrayMenu)>> = const { RefCell::new(None) };
+    /// Whether the locations and streaming servers of the menu are empty and wait to be filled (see
+    /// `look::Renewal`). Decides only; the lists are set in `show_tray_menu` and `fill_tray_places`.
+    static RENEWAL: RefCell<look::Renewal> = RefCell::default();
+    /// A location was chosen in the menu: the next hand-over lays the locations anew, even if the menu is the
+    /// same, because the click switched the check mark in Slint and in the desktop.
+    static PLACES_FORCED: Cell<bool> = const { Cell::new(false) };
     /// The answer owed to the last choice in the menu: its message also goes out as a notification, because
     /// the window may not be in front.
     static MENU_FEEDBACK: RefCell<notify::MenuFeedback> = RefCell::default();
     /// The start of the service that is running was asked for in the menu: a question that follows it must bring
     /// the window to the front.
     static MENU_START: Cell<bool> = const { Cell::new(false) };
+    /// Where the wish to connect came from, for which Celata starts the service first; taken once the service
+    /// answered. Every new wish sets it anew, also to nothing.
+    static START_ORIGIN: Cell<Option<arrival::Origin>> = const { Cell::new(None) };
+    /// Number of the arrival after connecting that was evaluated last.
+    static LAST_ARRIVAL: Cell<u64> = const { Cell::new(0) };
     /// One protection against double clicks for the links of "About Celata" and the hint about a new version.
     static LINK_DEBOUNCE: RefCell<donation::Debounce> = RefCell::default();
 }
 
 /// Builds the menu from the current state and hands it to the tray icon if it changed.
 fn show_tray_menu(window: &MainWindow, shared: &Shared) {
+    let forced = PLACES_FORCED.replace(false);
     if TRAY.with(|tray| tray.borrow().is_none()) {
         return;
     }
@@ -384,19 +417,56 @@ fn show_tray_menu(window: &MainWindow, shared: &Shared) {
             update: update_version.as_deref(),
         })
     };
-    let changed = LAST_MENU.with(|last| {
+    // The desktop decides only when it creates an entry whether the entry can carry a check mark. So when the
+    // places change (or a location was chosen, which switches the mark), they are handed over empty first and
+    // full in the next turn of the event loop; then the desktop creates the entries anew.
+    let (changed, first, places_changed) = LAST_MENU.with(|last| {
         let mut last = last.borrow_mut();
-        let changed = last
+        let first = last.is_none();
+        let differs = last
             .as_ref()
             .is_none_or(|(shown_language, shown)| *shown_language != language || *shown != menu);
+        let places_changed = forced
+            || last.as_ref().is_none_or(|(shown_language, shown)| {
+                *shown_language != language || look::places_changed(Some(shown), &menu)
+            });
+        let changed = differs || forced;
         if changed {
             *last = Some((language, menu.clone()));
         }
-        changed
+        (changed, first, places_changed)
     });
-    if changed {
-        with_tray(|tray| apply_tray_menu(tray, &menu, language));
+    if !changed {
+        return;
     }
+    let places = RENEWAL.with(|renewal| renewal.borrow_mut().change(first, places_changed));
+    with_tray(|tray| apply_tray_menu(tray, &menu, language, places == look::Places::Fill));
+    if places == look::Places::Clear {
+        slint::Timer::single_shot(Duration::ZERO, fill_tray_places);
+    }
+}
+
+/// Second step of laying the places anew: fills locations and streaming servers from the newest menu.
+fn fill_tray_places() {
+    if !RENEWAL.with(|renewal| renewal.borrow_mut().filled()) {
+        return;
+    }
+    let Some((language, menu)) = LAST_MENU.with(|last| last.borrow().clone()) else {
+        return;
+    };
+    with_tray(|tray| apply_tray_menu(tray, &menu, language, true));
+}
+
+/// After the choice of a location in the menu: lays the places of the menu anew once the click is through. The
+/// click switches the check mark in Slint and in the desktop, whatever the connection does next.
+fn renew_places_later(shared: &Shared) {
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        PLACES_FORCED.set(true);
+        if let Some(window) = shared.window.upgrade() {
+            show_tray_menu(&window, &shared);
+        }
+    });
 }
 
 fn tray_place(place: &look::MenuPlace) -> TrayPlace {
@@ -423,7 +493,8 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
 }
 
 /// Sets every text and model of the menu. The menu has no scroll position; the models are replaced whole.
-fn apply_tray_menu(tray: &CelataTray, menu: &look::TrayMenu, language: Language) {
+/// Without `places` the locations and the streaming servers are handed over empty.
+fn apply_tray_menu(tray: &CelataTray, menu: &look::TrayMenu, language: Language, places: bool) {
     let text = |key| SharedString::from(i18n::text(language, key));
     tray.set_show_label(text(Key::TrayShow));
     tray.set_status_label(menu.status.as_str().into());
@@ -436,6 +507,13 @@ fn apply_tray_menu(tray: &CelataTray, menu: &look::TrayMenu, language: Language)
         menu.side
             .as_ref()
             .map(|side| side.label.as_str())
+            .unwrap_or_default()
+            .into(),
+    );
+    tray.set_retry_label(
+        menu.retry
+            .as_ref()
+            .map(|retry| retry.label.as_str())
             .unwrap_or_default()
             .into(),
     );
@@ -454,6 +532,7 @@ fn apply_tray_menu(tray: &CelataTray, menu: &look::TrayMenu, language: Language)
     tray.set_locations_note(note);
     let continents = continents
         .iter()
+        .filter(|_| places)
         .map(|continent| TrayContinent {
             label: continent.label.as_str().into(),
             slots: model(
@@ -469,7 +548,9 @@ fn apply_tray_menu(tray: &CelataTray, menu: &look::TrayMenu, language: Language)
         .collect();
     tray.set_continents(model(continents));
     tray.set_streaming_label(text(Key::TrayStreaming));
-    tray.set_streaming(model(menu.streaming.iter().map(tray_place).collect()));
+    tray.set_streaming(model(
+        menu.streaming.iter().filter(|_| places).map(tray_place).collect(),
+    ));
     tray.set_update_label(menu.update.as_deref().unwrap_or_default().into());
     tray.set_about_label(text(Key::TrayAbout));
     tray.set_quit_label(text(Key::TrayQuit));
@@ -504,6 +585,7 @@ fn menu_choice(shared: &Shared, action: &MenuAction) {
             | MenuDecision::StartThenConnect { .. }
             | MenuDecision::Disconnect
             | MenuDecision::Route
+            | MenuDecision::Retry
     ) {
         MENU_FEEDBACK.with(|feedback| feedback.borrow_mut().chosen(Instant::now(), notice_count));
         REVEALED.set(false);
@@ -512,10 +594,11 @@ fn menu_choice(shared: &Shared, action: &MenuAction) {
         MenuDecision::BringBack => bring_window_back(shared),
         MenuDecision::Connect(host) => {
             choose_location(&window, shared, &host);
-            start_connect(shared, host);
+            start_connect(shared, host, Some(arrival::Origin::Menu));
         }
         MenuDecision::StartThenConnect { target } => {
             MENU_START.set(true);
+            START_ORIGIN.set(Some(arrival::Origin::Menu));
             choose_location(&window, shared, &target);
             start_service_then_connect(shared, target);
         }
@@ -538,10 +621,15 @@ fn menu_choice(shared: &Shared, action: &MenuAction) {
             window.set_about_open(true);
         }
         MenuDecision::Quit => quit_from_menu(shared),
+        MenuDecision::Retry => start_retry(shared, Some(arrival::Origin::Menu)),
     }
     // Whatever was chosen: a question it opened must be seen.
     if !was_open && question_open(shared, &window) {
         bring_window_back(shared);
+    }
+    // A location chosen in the menu switches the check mark there, also if nothing else changes.
+    if matches!(action, MenuAction::Choose(_)) {
+        renew_places_later(shared);
     }
 }
 
@@ -627,6 +715,7 @@ fn on_presence(shared: &Shared, presence: TrayPresence) {
         // Set colour, text and menu anew, also if they did not change since the last time.
         STATE_ICON.with(|shown| *shown.borrow_mut() = None);
         LAST_MENU.with(|last| *last.borrow_mut() = None);
+        RENEWAL.with(|renewal| renewal.borrow_mut().reset());
         let monitor = lock(&shared.monitor);
         let view = monitor.view();
         let state_color = look::state_color(monitor.display());
@@ -736,18 +825,20 @@ fn main() -> ExitCode {
         }
         // "Unblock internet" without the window: no desktop entry, no icon, no name on the bus.
         cli::Command::Unblock => {
+            // First, in every case: a remembered protection must not bring the block back at the next start.
+            let protection = protection::forget();
             let outcome = celata::unblock::unblock(
                 &Client::default(),
                 killswitch::is_blocked,
                 celata::unblock::Wait::default(),
             );
-            let text = celata::unblock::message(&outcome, stored_language());
-            if celata::unblock::is_success(&outcome) {
-                println!("{text}");
+            let report = celata::unblock::report(&outcome, &protection, stored_language());
+            if report.is_success() {
+                println!("{}", report.text);
             } else {
-                eprintln!("{text}");
+                eprintln!("{}", report.text);
             }
-            return ExitCode::from(celata::unblock::exit_code(&outcome));
+            return ExitCode::from(report.code);
         }
         cli::Command::Unknown(argument) => {
             eprintln!("{}", cli::unknown_text(stored_language(), &argument));
@@ -818,13 +909,17 @@ fn main() -> ExitCode {
         notifier: notify::spawn().ok(),
         last_shown: Arc::new(Mutex::new(notify::Shown::default())),
         session: Arc::new(Mutex::new(Session::default())),
+        latency: Arc::new(Mutex::new(latency::Tracker::default())),
     };
     ACTIVATE.with(|activate| *activate.borrow_mut() = Some(shared.clone()));
     // On every way of starting, also at login without the window: start the service if it does not run. Celata
-    // never connects by itself afterwards.
+    // connects by itself afterwards only to restore a remembered protection.
     if lock(&shared.monitor).begin_startup_check() {
         start_service_check(&shared);
+        start_service_check(&shared);
     }
+    // A remembered protection comes first: from here on Celata sends nothing of its own until the block stands.
+    begin_protection(&shared);
     LISTS.with(|lists| {
         let lists = lists.borrow();
         window.set_servers(ModelRc::from(lists.servers.clone()));
@@ -842,6 +937,7 @@ fn main() -> ExitCode {
     let bundle = shared.clone();
     bundle_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
         check_pending(&bundle);
+        check_latency(&bundle);
         let mut monitor = lock(&bundle.monitor);
         if monitor.expire_external_ip(Instant::now()) {
             let _ = push(&bundle, &monitor);
@@ -875,16 +971,25 @@ fn main() -> ExitCode {
     // The location of the overview follows the selection in the list or in "Favorite locations"; the list
     // shows a selection inside a folded country at the country.
     let selection = shared.clone();
-    window.on_selection_changed(move |_host| {
+    window.on_selection_changed(move |host| {
+        // The click is the only trigger of a measurement without a connection (feature 025).
+        lock(&selection.latency).clicked(&host, Instant::now());
         if let Some(window) = selection.window.upgrade() {
             show_location(&window, &lock(&selection.countries));
             show_lists(&window, &selection);
+            let epoch = lock(&selection.monitor).epoch();
+            show_latency(&window, &selection, epoch);
         }
     });
     let reload = shared.clone();
-    window.on_reload_servers(move || load_servers(&reload));
+    window.on_reload_servers(move || {
+        if lock(&reload.monitor).network_allowed() {
+            load_servers(&reload);
+        }
+    });
     let free = shared.clone();
-    window.on_free_only_changed(move |_| {
+    window.on_free_only_changed(move |on| {
+        lock(&free.session).free_only = on;
         if let Some(window) = free.window.upgrade() {
             show_lists(&window, &free);
         }
@@ -896,6 +1001,8 @@ fn main() -> ExitCode {
     window.set_fix_rule_command(unit::rule_command(desktop::program_path().ok().as_deref()).into());
     let start_service = shared.clone();
     window.on_start_service_clicked(move || start_service_interactive(&start_service));
+    let retry = shared.clone();
+    window.on_retry_restore_clicked(move || start_retry(&retry, None));
     let guide = shared.clone();
     window.on_setup_guide_clicked(move || open_link(&guide, about::SETUP_GUIDE_URL, Key::SetupGuideBlockedNotice));
     let disconnect = shared.clone();
@@ -976,8 +1083,13 @@ fn main() -> ExitCode {
     // complete at once, without waiting for the network or the server list.
     apply_language(&window, &shared, language);
     start_observer(&shared);
-    load_servers(&shared);
-    check_streaming(&shared);
+    // With a remembered protection nothing of this goes out before the block stands (`release_network`).
+    if lock(&shared.monitor).network_allowed() {
+        load_servers(&shared);
+        check_streaming(&shared);
+    } else {
+        window.set_list_state("loading".into());
+    }
     start_presence(&shared);
 
     // The event loop runs until `close_app`: the window may be hidden while Celata keeps running. Started at
@@ -999,6 +1111,9 @@ fn main() -> ExitCode {
         check_window_reachable(&restore);
         observe_window(&restore);
         check_update(&restore);
+        release_network(&restore);
+        sync_protection(&restore);
+        check_sleep(&restore);
     });
     let result = shown.and_then(|()| slint::run_event_loop_until_quit());
     match result {
@@ -1028,6 +1143,7 @@ fn push_with(shared: &Shared, monitor: &Monitor, reveal: bool) -> Result<(), sli
     let next = notify::Shown {
         display: monitor.display().cloned(),
         connect_target: view.connect_target.clone(),
+        unprotected: view.unprotected,
     };
     let event = {
         let mut last = lock(&shared.last_shown);
@@ -1040,12 +1156,16 @@ fn push_with(shared: &Shared, monitor: &Monitor, reveal: bool) -> Result<(), sli
     let button = look::main_button(monitor.display(), &view);
     let connected = matches!(monitor.display(), Some(DisplayState::Connected { .. }));
     let notice_count = monitor.notice_count();
+    let arrival = monitor.arrival();
+    let epoch = monitor.epoch();
     let shared = shared.clone();
     slint::invoke_from_event_loop(move || {
         if let Some(window) = shared.window.upgrade() {
             show(&window, &view, tone, button, state_color, &lock(&shared.countries));
             show_state_icon(&shared, &window, &view, state_color);
             show_location(&window, &lock(&shared.countries));
+            show_latency(&window, &shared, epoch);
+            show_arrival(&window, arrival);
             show_tray_menu(&window, &shared);
             // "Connected" in the lists follows the connected server; built anew only when it changes.
             let connected_host = window.get_connected_host();
@@ -1061,6 +1181,18 @@ fn push_with(shared: &Shared, monitor: &Monitor, reveal: bool) -> Result<(), sli
             notify_change(&shared, &window, event, notice, notice_count);
         }
     })
+}
+
+/// Moves the window to the overview when an attempt that the user started has just succeeded and "Connected" was
+/// drawn in the same pass. Each arrival is evaluated once, with the page shown at that moment. Nothing else
+/// happens: the window is not brought forward or shown, no question or dialog is touched, and the lists keep
+/// their state.
+fn show_arrival(window: &MainWindow, arrival: Option<(u64, arrival::Origin)>) {
+    let (seen, overview) = arrival::next(LAST_ARRIVAL.get(), arrival, &window.get_page());
+    LAST_ARRIVAL.set(seen);
+    if overview {
+        window.set_page(arrival::OVERVIEW.into());
+    }
 }
 
 thread_local! {
@@ -1130,10 +1262,447 @@ fn start_observer(shared: &Shared) {
             if changed && push_revealing(&shared, &mut monitor).is_err() {
                 return Flow::Stop;
             }
-            connect_after_start(&shared, &mut monitor);
+            after_observation(&shared, &mut monitor);
             flow
         });
     });
+}
+
+/// What follows every answer of the service: a connection wished for before the service ran, a restoring that
+/// is due, and the return of the service while Celata runs.
+fn after_observation(shared: &Shared, monitor: &mut Monitor) {
+    connect_after_start(shared, monitor);
+    if let Some(job) = monitor.take_restore_job() {
+        spawn_restore(shared, job);
+    }
+    if let Some(routes_stand) = monitor.service_returned() {
+        // Decided in the window thread: the settings are read there, never while the monitor is locked.
+        let shared = shared.clone();
+        let _ = slint::invoke_from_event_loop(move || restore_after_return(&shared, routes_stand));
+    }
+}
+
+/// Whether the entry for the start at login is on, as the file says.
+fn autostart_state() -> AutostartState {
+    autostart::config_home()
+        .and_then(|home| autostart::current(&home).ok())
+        .unwrap_or(AutostartState::Off)
+}
+
+/// At start: a remembered protection applies if "Start at login" and "Kill switch" are still on; otherwise the
+/// file is dropped. From then on Celata sends nothing of its own until the block stands.
+fn begin_protection(shared: &Shared) {
+    let Some(file) = protection::load() else { return };
+    let kill_switch = lock(&shared.settings).current.kill_switch;
+    match protection::at_start(Some(file), autostart_state(), kill_switch) {
+        AtStart::Nothing => {}
+        AtStart::Discard => {
+            let _ = protection::forget();
+        }
+        AtStart::Restore(choice) => lock(&shared.monitor).expect_restore(choice, RestoreOrigin::Startup),
+    }
+}
+
+/// The service came back while Celata runs and the protection was remembered: restore it the same way, once.
+fn restore_after_return(shared: &Shared, routes_stand: bool) {
+    let kill_switch = lock(&shared.settings).current.kill_switch;
+    let choice = match protection::at_start(protection::load(), autostart_state(), kill_switch) {
+        AtStart::Restore(choice) => choice,
+        AtStart::Discard => {
+            let _ = protection::forget();
+            return;
+        }
+        AtStart::Nothing => return,
+    };
+    let mut monitor = lock(&shared.monitor);
+    if monitor.restore_after_return(choice, routes_stand)
+        && let Some(job) = monitor.take_restore_job()
+    {
+        let _ = push(shared, &monitor);
+        drop(monitor);
+        spawn_restore(shared, job);
+    }
+}
+
+/// The button "Try again" and its entry in the menu: restores once more with the remembered choice.
+fn start_retry(shared: &Shared, origin: Option<arrival::Origin>) {
+    let mut monitor = lock(&shared.monitor);
+    if monitor.retry_restore()
+        && let Some(job) = monitor.take_restore_job()
+    {
+        if let Some(origin) = origin {
+            monitor.attempt_from(origin);
+        }
+        let _ = push(shared, &monitor);
+        drop(monitor);
+        spawn_restore(shared, job);
+    }
+}
+
+/// Remembers how the protection is to be restored; the only place that writes the file. A file that cannot be
+/// written is a message, never a reason to stop.
+fn remember_choice(shared: &Shared, choice: &protection::Choice) {
+    if let Err(error) = protection::remember(choice) {
+        show_toast(
+            shared,
+            Phrase::fill(Key::SettingsSaveFailed, [Phrase::raw(error.to_string())]),
+            true,
+        );
+    }
+}
+
+/// Ends the remembered protection before the service is called. If the file cannot be removed, a message says
+/// so, and the caller goes on: the way out is never blocked by it.
+fn forget_protection(shared: &Shared) {
+    if let Err(error) = protection::forget() {
+        show_toast(
+            shared,
+            Phrase::fill(Key::CliProtectionFailed, [Phrase::raw(error.to_string())]),
+            true,
+        );
+    }
+}
+
+/// After an own connection or switch: remember it if the start at login and the kill switch are on.
+fn remember_connected(shared: &Shared, via_best: bool, host: &str) {
+    lock(&shared.session).chosen = Some((via_best, host.to_owned()));
+    let kill_switch = lock(&shared.settings).current.kill_switch;
+    if protection::should_remember(autostart_state(), kill_switch) {
+        remember_choice(shared, &protection::choice_for(via_best, host));
+    }
+}
+
+thread_local! {
+    /// Whether "Start at login" and "Kill switch" were both on at the last look.
+    static PROTECTION_ON: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Both clocks at the last look, for recognising sleep.
+    static CLOCKS: Cell<Option<wake::Clocks>> = const { Cell::new(None) };
+}
+
+/// Once a second: when the second of the two settings is turned on while connected, the connection is
+/// remembered from then on.
+fn sync_protection(shared: &Shared) {
+    let kill_switch = lock(&shared.settings).current.kill_switch;
+    let now = protection::should_remember(autostart_state(), kill_switch);
+    let before = PROTECTION_ON.replace(Some(now));
+    if before != Some(false) || !now {
+        return;
+    }
+    let connected = {
+        let monitor = lock(&shared.monitor);
+        match monitor.display() {
+            Some(DisplayState::Connected { .. }) => Some(monitor.view().connected_host),
+            _ => None,
+        }
+    };
+    let Some(host) = connected.filter(|host| !host.is_empty()) else {
+        return;
+    };
+    let chosen = lock(&shared.session).chosen.clone();
+    let choice = match chosen {
+        Some((via_best, chosen_host)) if chosen_host.eq_ignore_ascii_case(&host) => {
+            protection::choice_for(via_best, &host)
+        }
+        _ => protection::choice_for(false, &host),
+    };
+    remember_choice(shared, &choice);
+}
+
+/// Once a second: after sleep the connection shown is checked before it is believed.
+fn check_sleep(shared: &Shared) {
+    let now = wake::Clocks {
+        boot: match wake::read_boot_clock() {
+            Some(boot) => boot,
+            None => return,
+        },
+        mono: Instant::now(),
+    };
+    let slept = CLOCKS.replace(Some(now)).is_some_and(|before| wake::slept(before, now));
+    if slept {
+        let mut monitor = lock(&shared.monitor);
+        if monitor.woke() {
+            let _ = push(shared, &monitor);
+        }
+    }
+}
+
+/// Once a second: what Celata held back while a restoring was expected is done as soon as it is allowed to send
+/// again.
+fn release_network(shared: &Shared) {
+    if lock(&shared.monitor).take_network_released() {
+        load_servers(shared);
+        check_streaming(shared);
+        check_update(shared);
+    }
+}
+
+/// Thread "restore": sets the block, waits for a network, resolves the choice and connects once. All decisions
+/// are the monitor's; this only carries them out.
+fn spawn_restore(shared: &Shared, job: RestoreJob) {
+    let shared = shared.clone();
+    spawn("restore", move || {
+        select_restored_location(&shared, &job.choice);
+        let outcome = restore_flow(&shared, &job);
+        if let Some(outcome) = outcome {
+            end_restore(&shared, outcome);
+        }
+    });
+}
+
+/// The remembered choice becomes the selection of the overview, as after a click.
+fn select_restored_location(shared: &Shared, choice: &protection::Choice) {
+    let host = choice.target().to_owned();
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = shared.window.upgrade() {
+            choose_location(&window, &shared, &host);
+        }
+    });
+}
+
+/// The three steps. `None`: the monitor ended the restoring itself (a reason is shown, or the user took over).
+fn restore_flow(shared: &Shared, job: &RestoreJob) -> Option<RestoreOutcome> {
+    if job.step == RestoreStep::Blocking && !restore_block(shared) {
+        return None;
+    }
+    if !restore_wait(shared) {
+        return None;
+    }
+    Some(restore_connect(shared, &job.choice))
+}
+
+/// `/route`, the same call as "Block internet". If it fails, the reason is shown and the internet stays open.
+fn restore_block(shared: &Shared) -> bool {
+    let settings = lock(&shared.settings).current.clone();
+    let mut ledger = Ledger::new(lock(&shared.settings).applied.clone(), settings::invocation_id());
+    let result = run_route(&shared.client, &mut ledger, &settings);
+    remember(shared, ledger);
+    let reason = match result {
+        RouteResult::Routed => return true,
+        RouteResult::Untested(version) => settings::untested_notice(&version),
+        RouteResult::Rejected(message) => Phrase::raw(message),
+        RouteResult::Failed(error) => error.phrase(),
+        RouteResult::Disabled => Phrase::key(Key::RouteHint),
+    };
+    let mut monitor = lock(&shared.monitor);
+    monitor.restore_route_failed(reason);
+    let _ = push_revealing(shared, &mut monitor);
+    false
+}
+
+/// Waits until the block stands and a network is ready; the monitor keeps the time limits.
+fn restore_wait(shared: &Shared) -> bool {
+    let mut network = false;
+    let mut round = 0_u32;
+    loop {
+        // The routes are looked at twice a second, the network once a second.
+        if round.is_multiple_of(2) {
+            network = netready::is_ready().unwrap_or(false);
+        }
+        round = round.wrapping_add(1);
+        let tick = {
+            let mut monitor = lock(&shared.monitor);
+            let tick = monitor.restore_tick(Instant::now(), blocked(), network);
+            let _ = push_revealing(shared, &mut monitor);
+            tick
+        };
+        match tick {
+            RestoreTick::Connect => return true,
+            RestoreTick::Stop => return false,
+            RestoreTick::Wait => thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
+/// The candidates of the remembered choice, in the order to try. Without any request: the stored list of
+/// locations and the clock and zone of this computer.
+fn restore_hosts(shared: &Shared, choice: &protection::Choice) -> Result<(Vec<String>, bool), RestoreFailure> {
+    let cache = servers::cache_path();
+    // The block stands: nothing is fetched; an old list is as good as none newer.
+    let loaded = servers::load(cache.as_deref(), SystemTime::now(), || Err(servers::LoadError::Network));
+    show_stored_list(shared, loaded.as_ref().ok().map(|loaded| loaded.countries.clone()));
+    let origin = match choice {
+        protection::Choice::Best => zone::system_origin(),
+        protection::Choice::Host(_) => None,
+    };
+    let (failed_derived, excluded, free_only) = {
+        let session = lock(&shared.session);
+        (
+            session.failed_derived.clone(),
+            session.best.excluded().clone(),
+            session.free_only,
+        )
+    };
+    let list = loaded.as_ref().ok().map(|loaded| loaded.countries.as_slice());
+    protection::resolve(choice, list, &failed_derived, &excluded, free_only, origin.as_ref()).map_err(|reason| {
+        match reason {
+            protection::Unresolved::NoServerList => RestoreFailure::NoServerList,
+            protection::Unresolved::ChoiceUnavailable => RestoreFailure::ChoiceUnavailable,
+        }
+    })
+}
+
+/// The stored list names places in the window and the menu while the list of the service is not loaded yet.
+/// `load_servers` replaces it as soon as it is allowed to send requests.
+fn show_stored_list(shared: &Shared, countries: Option<Vec<Country>>) {
+    let Some(mut countries) = countries else { return };
+    {
+        let mut shown = lock(&shared.countries);
+        if !shown.is_empty() {
+            return;
+        }
+        servers::drop_derived(&mut countries, &lock(&shared.session).failed_derived);
+        *shown = countries;
+    }
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = shared.window.upgrade() {
+            show_lists(&window, &shared);
+            show_location(&window, &lock(&shared.countries));
+            let _ = push(&shared, &lock(&shared.monitor));
+        }
+    });
+}
+
+/// Resolves the choice and connects; at most [`best::MAX_TRIES`] candidates for "Best location".
+fn restore_connect(shared: &Shared, choice: &protection::Choice) -> RestoreOutcome {
+    match restore_hosts(shared, choice) {
+        Ok((hosts, via_best)) => restore_try(shared, &hosts, via_best),
+        Err(failure) => RestoreOutcome::Failed(failure),
+    }
+}
+
+/// One `/connect` after another until one works. The block stands the whole time (`was_free` is false), so a
+/// failure leaves it as it is.
+fn restore_try(shared: &Shared, hosts: &[String], via_best: bool) -> RestoreOutcome {
+    let mut failure = RestoreFailure::ChoiceUnavailable;
+    for host in hosts.iter().take(best::MAX_TRIES) {
+        {
+            let mut monitor = lock(&shared.monitor);
+            monitor.restore_resolved(host);
+            let _ = push(shared, &monitor);
+        }
+        let (target, mut ledger) = {
+            let store = lock(&shared.settings);
+            (
+                Target::new(host, store.current.clone()),
+                Ledger::new(store.applied.clone(), settings::invocation_id()),
+            )
+        };
+        let result = run_connect(&shared.client, &mut ledger, &target, false, false);
+        remember(shared, ledger);
+        let Some(reason) = result.restore_failure() else {
+            lock(&shared.session).best.started(via_best, host);
+            return RestoreOutcome::Connected(host.clone());
+        };
+        failure = reason;
+        if result.name_failed() {
+            if via_best {
+                lock(&shared.session).best.failed(host);
+            }
+            forget_derived(shared, host);
+        }
+        // Only a name the service does not know is worth another candidate.
+        if !(via_best && result.name_failed()) {
+            break;
+        }
+    }
+    RestoreOutcome::Failed(failure)
+}
+
+/// The monitor learns the result; a connection is remembered anew (new time of connecting).
+fn end_restore(shared: &Shared, outcome: RestoreOutcome) {
+    let end = {
+        let mut monitor = lock(&shared.monitor);
+        let end = monitor.finish_restore(outcome);
+        let _ = push_revealing(shared, &mut monitor);
+        end
+    };
+    if let RestoreEnd::Connected(choice) = end {
+        lock(&shared.session).chosen = Some((matches!(choice, protection::Choice::Best), choice.target().to_owned()));
+        remember_choice(shared, &choice);
+    }
+    refresh_lists(shared);
+    refresh(shared);
+}
+
+// --- Response time of a location (feature 025) ---
+
+/// One beat of the timer: tells the tracker what the window and the monitor show, and starts the measurement it
+/// asks for. The monitor is locked only for the two reads and never together with the tracker.
+fn check_latency(shared: &Shared) {
+    let Some(window) = shared.window.upgrade() else { return };
+    let (epoch, situation) = {
+        let monitor = lock(&shared.monitor);
+        (monitor.epoch(), monitor.latency_situation())
+    };
+    let selected = window.get_selected_host().to_string();
+    let measurable = look::measurable_host(&selected, &lock(&shared.countries));
+    let (port, interface) = {
+        let store = lock(&shared.settings);
+        (store.current.port, store.current.interface.clone())
+    };
+    let input = latency::Input {
+        now: Instant::now(),
+        epoch,
+        situation,
+        selected,
+        measurable,
+        overview: window.get_page() == arrival::OVERVIEW,
+        visible: !WINDOW_HIDDEN.get() && window.window().is_visible(),
+        focused: window_focused(&window),
+        port,
+        interface,
+    };
+    let start = lock(&shared.latency).tick(&input);
+    if let Some(start) = start {
+        spawn_probe(shared, start);
+    }
+    show_latency(&window, shared, epoch);
+}
+
+/// The thread "latency": sends the requests of one measurement (`probe::run`) and reports the outcome in the window
+/// thread. Before every request it asks whether the display is still the same and the order still stands, each
+/// lock only for its own call. Connecting, disconnecting, switching and blocking never wait for it.
+fn spawn_probe(shared: &Shared, start: latency::Start) {
+    let shared = shared.clone();
+    spawn("latency", move || {
+        let allowed = || {
+            let same = lock(&shared.monitor).may_probe(start.epoch);
+            same && lock(&shared.latency).is_current(start.number, Instant::now())
+        };
+        let outcome = probe::run(&start, &allowed);
+        let number = start.number;
+        let report = shared.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            lock(&report.latency).finished(number, outcome, Instant::now());
+            if let Some(window) = report.window.upgrade() {
+                let epoch = lock(&report.monitor).epoch();
+                show_latency(&window, &report, epoch);
+            }
+        });
+    });
+}
+
+/// Hands the value for the location that is shown to the window: the connected location while connected, otherwise
+/// the selected one. Nothing stands there unless the tracker has a value for exactly this location in the display
+/// with the counter `epoch`.
+fn show_latency(window: &MainWindow, shared: &Shared, epoch: u64) {
+    let connected = window.get_connected_host();
+    let host = if connected.is_empty() {
+        window.get_selected_host()
+    } else {
+        connected
+    };
+    let reading = if host.is_empty() {
+        None
+    } else {
+        lock(&shared.latency).reading(&host, epoch)
+    };
+    let (text, spoken) = look::latency_texts(reading.as_ref(), i18n::current());
+    window.set_latency_host(if text.is_empty() { SharedString::default() } else { host });
+    window.set_latency_text(text.into());
+    window.set_latency_spoken(spoken.into());
 }
 
 /// Every wish to connect from the window (main button, double click in a list or in "Favorite locations"): with
@@ -1142,20 +1711,31 @@ fn start_observer(shared: &Shared) {
 fn connect_or_start(shared: &Shared, target: &str) {
     // A wish from the window replaces one from the menu.
     MENU_START.set(false);
+    // The page is the one that was clicked: every page is a block of its own in the window.
+    let origin = window_origin(shared);
+    START_ORIGIN.set(origin);
     let wish = {
         let monitor = lock(&shared.monitor);
         look::connect_wish(monitor.display(), &monitor.view(), target)
     };
     match wish {
-        ConnectWish::Connect(target) => start_connect(shared, target),
+        ConnectWish::Connect(target) => start_connect(shared, target, origin),
         ConnectWish::StartThenConnect(target) => start_service_then_connect(shared, target),
         ConnectWish::Nothing => {}
     }
 }
 
+/// Where a wish from the window comes from: the page that is shown, if the move to the overview applies to it.
+fn window_origin(shared: &Shared) -> Option<arrival::Origin> {
+    let window = shared.window.upgrade()?;
+    arrival::origin_of_page(&window.get_page())
+}
+
 /// Starts the service for a wish to connect; `target` ("Best location" as the mark) is resolved only after the
 /// first answer of the service.
 fn start_service_then_connect(shared: &Shared, target: String) {
+    // A wish to connect voids a click that waits for its measurement, also when the service has to start first.
+    lock(&shared.latency).connect_wanted();
     let started = {
         let mut monitor = lock(&shared.monitor);
         let started = monitor.request_start(Some(target));
@@ -1177,7 +1757,7 @@ fn connect_after_start(shared: &Shared, monitor: &mut Monitor) {
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = shared.window.upgrade() else { return };
             let was_open = question_open(&shared, &window);
-            start_connect(&shared, target);
+            start_connect(&shared, target, START_ORIGIN.take());
             if MENU_START.replace(false) && !was_open && question_open(&shared, &window) {
                 bring_window_back(&shared);
             }
@@ -1257,15 +1837,16 @@ fn follow_start(shared: &Shared) {
 /// "Best location" (`best::BEST`, also an empty selection) is resolved here and only here into a host of the
 /// list: time zone or system language of this computer and the loaded list, no request.
 /// The mark itself never reaches the service.
-fn start_connect(shared: &Shared, host: String) {
+fn start_connect(shared: &Shared, host: String, from: Option<arrival::Origin>) {
+    lock(&shared.latency).connect_wanted();
     let pick = if best::is_best(&host) {
         let origin = zone::system_origin();
-        match pick_best(shared, origin.as_ref()) {
+        match pick_best(shared, origin.as_ref(), from) {
             Some(pick) => pick,
             None => return,
         }
     } else {
-        Pick::own(host)
+        Pick::own(host, from)
     };
     let blocked_start = {
         let monitor = lock(&shared.monitor);
@@ -1292,7 +1873,7 @@ fn start_connect(shared: &Shared, host: String) {
 
 /// Carries out the decision of `best::choose` for "Best location": a notice without any call, or the host
 /// with the further candidates. Only in the window thread.
-fn pick_best(shared: &Shared, origin: Option<&best::Origin>) -> Option<Pick> {
+fn pick_best(shared: &Shared, origin: Option<&best::Origin>, from: Option<arrival::Origin>) -> Option<Pick> {
     let window = shared.window.upgrade()?;
     let ranked = {
         let countries = lock(&shared.countries);
@@ -1319,7 +1900,11 @@ fn pick_best(shared: &Shared, origin: Option<&best::Origin>) -> Option<Pick> {
             }
             None
         }
-        Choice::Go { host, rest } => Some(Pick { host, best: Some(rest) }),
+        Choice::Go { host, rest } => Some(Pick {
+            host,
+            best: Some(rest),
+            origin: from,
+        }),
     }
 }
 
@@ -1341,6 +1926,9 @@ fn begin_connect(shared: &Shared, pick: Pick, confirmed: bool) {
         let Some(start) = monitor.begin_connect(&pick.host) else {
             return;
         };
+        if let Some(origin) = pick.origin {
+            monitor.attempt_from(origin);
+        }
         let _ = push(shared, &monitor);
         start
     };
@@ -1368,6 +1956,9 @@ fn begin_connect(shared: &Shared, pick: Pick, confirmed: bool) {
             let mut monitor = lock(&shared.monitor);
             monitor.finish_connect(&result);
             let _ = push(&shared, &monitor);
+        }
+        if matches!(result, ConnectResult::Connected) {
+            remember_connected(&shared, pick.via_best(), &host);
         }
         if result.name_failed() {
             // Without a check of names beforehand: the next attempt takes the next candidate.
@@ -1483,6 +2074,9 @@ fn start_switch(shared: &Shared, from: String, pick: Pick) {
             monitor.finish_switch(&result);
             let _ = push(&shared, &monitor);
         }
+        if matches!(result, SwitchResult::Switched) {
+            remember_connected(&shared, pick.via_best(), &to);
+        }
         if result.name_failed() {
             if pick.via_best() {
                 lock(&shared.session).best.failed(&to);
@@ -1542,7 +2136,7 @@ fn refresh(shared: &Shared) {
     let mut monitor = lock(&shared.monitor);
     monitor.observe(observation);
     let _ = push_revealing(shared, &mut monitor);
-    connect_after_start(shared, &mut monitor);
+    after_observation(shared, &mut monitor);
 }
 
 /// Disconnects in the background with `/destroy`. With `closing` the window only closes after success;
@@ -1555,9 +2149,14 @@ fn start_disconnect(shared: &Shared, closing: bool) -> bool {
         let start = monitor.begin_disconnect(closing);
         let _ = push(shared, &monitor);
         match start {
-            DisconnectStart::Now => {}
-            DisconnectStart::Deferred => return true,
+            DisconnectStart::Now | DisconnectStart::Deferred => {}
             DisconnectStart::No => return false,
+        }
+        drop(monitor);
+        // The user ends the connection: it must not come back at the next start, and not if the call fails.
+        forget_protection(shared);
+        if start == DisconnectStart::Deferred {
+            return true;
         }
     }
     let shared = shared.clone();
@@ -1618,6 +2217,7 @@ fn start_close_unblock(shared: &Shared) {
 
 /// Thread "unblock": `/destroy`, then what the monitor says about the end.
 fn spawn_unblock(shared: &Shared) {
+    forget_protection(shared);
     let shared = shared.clone();
     spawn("unblock", move || {
         let result = run_unblock(&shared.client);
@@ -1764,7 +2364,7 @@ fn observe_window(shared: &Shared) {
 fn bring_message_back(shared: &Shared) {
     bring_window_back(shared);
     if let Some(window) = shared.window.upgrade() {
-        window.set_page("overview".into());
+        window.set_page(arrival::OVERVIEW.into());
     }
 }
 
@@ -2119,6 +2719,7 @@ fn show_location(window: &MainWindow, countries: &[Country]) {
     window.set_location_label(location.label.into());
     window.set_location_flag(location.code.as_deref().map(flag).unwrap_or_default());
     window.set_location_best(location.best);
+    window.set_location_host(location.host.into());
 }
 
 /// Transfers the display into the window.
@@ -2150,7 +2751,7 @@ fn show(
             view.message.title,
             [Phrase::raw(look::target_short(target, countries, language))],
         ),
-        None => Phrase::key(view.message.title),
+        None => Phrase::key(look::short_title(view.message.title)),
     };
     window.set_status_short(tr(&short));
     window.set_status_text(tk(view.message.text));
@@ -2177,6 +2778,14 @@ fn show(
     window.set_start_button_busy(view.start_button == StartButton::Busy);
     window.set_fix_rule_visible(view.fix_rule);
     window.set_guide_link_visible(view.guide_link);
+    // The reason for a failed restoring; with an open internet and no reason of its own, the plain sentence.
+    let reason = match (&view.restore_failure, view.unprotected) {
+        (Some(reason), _) => tr(reason),
+        (None, true) => tk(Key::RestoreUnprotected),
+        (None, false) => SharedString::new(),
+    };
+    window.set_restore_reason(reason);
+    window.set_restore_buttons_visible(view.retry_button);
     window.set_connecting(view.connecting);
     window.set_can_disconnect(view.can_disconnect);
     window.set_can_switch(view.can_switch);
@@ -2367,6 +2976,12 @@ fn show_settings_state(window: &MainWindow, store: &SettingsStore, connected: bo
         )
     };
     window.set_settings_state(tk(text));
+    // Without the kill switch nothing is restored after a restart: said right under the setting.
+    window.set_kill_switch_note(if store.current.kill_switch {
+        SharedString::new()
+    } else {
+        tk(Key::SettingsKillSwitchOffNote)
+    });
 }
 
 /// Shows blocked categories and the hits of the search.
@@ -2493,6 +3108,15 @@ fn handle_edit(shared: &Shared, edit: Edit) {
 /// period until reconnecting; without a connection the set applies from the next one.
 fn store_settings(window: &MainWindow, store: &mut SettingsStore, new: Settings, gate: &ReapplyGate) {
     let old = std::mem::replace(&mut store.current, new);
+    if old.kill_switch && !store.current.kill_switch {
+        // Without the kill switch there is nothing to restore: the protection after a restart ends.
+        if let Err(error) = protection::forget() {
+            set_file_notice(
+                window,
+                Some(Phrase::fill(Key::CliProtectionFailed, [Phrase::raw(error.to_string())])),
+            );
+        }
+    }
     let now = Instant::now();
     match gate {
         ReapplyGate::Never => store.pending = None,
@@ -2813,6 +3437,7 @@ fn refresh_texts(window: &MainWindow, shared: &Shared) {
         state_color,
         &lock(&shared.countries),
     );
+    let epoch = monitor.epoch();
     drop(monitor);
     // "Best location" stays selected under its name in the new language.
     if best::is_best(&window.get_selected_host()) {
@@ -2823,6 +3448,7 @@ fn refresh_texts(window: &MainWindow, shared: &Shared) {
     show_fixed_texts(window);
     show_lists(window, shared);
     show_location(window, &lock(&shared.countries));
+    show_latency(window, shared, epoch);
     show_settings(window, &lock(&shared.settings), connected);
     show_close_dialog(window);
     show_confirm(window);
@@ -2973,6 +3599,10 @@ fn connect_application(window: &MainWindow, shared: &Shared) {
     });
     let toggle = shared.clone();
     window.on_autostart_toggled(move |on| {
+        if !on {
+            // Without the start at login nothing is restored: end the remembered protection first.
+            forget_protection(&toggle);
+        }
         let changed = match (desktop::program_path(), autostart::config_home()) {
             (Ok(exe), Some(home)) if on => autostart::enable(&exe, &home),
             (_, Some(home)) if !on => autostart::disable(&home),
@@ -2997,7 +3627,7 @@ thread_local! {
 /// the service is known, then once a day. Never while the internet is blocked or the routes cannot be read;
 /// such a check is left out until the next one is due.
 fn check_update(shared: &Shared) {
-    if !lock(&shared.settings).app.update_check {
+    if !lock(&shared.settings).app.update_check || !lock(&shared.monitor).network_allowed() {
         return;
     }
     let Some(display) = lock(&shared.monitor).display().cloned() else {
@@ -3032,17 +3662,9 @@ fn check_update(shared: &Shared) {
     });
 }
 
-/// The hint in the overview in the language in force; empty without a newer version.
+/// "Update available" in the sidebar, once a newer version was found.
 fn show_update(window: &MainWindow) {
-    let text = UPDATE.with(|schedule| {
-        schedule.borrow().shown().map(|version| {
-            i18n::fill(
-                i18n::text(i18n::current(), Key::UpdateAvailable),
-                &[version.to_string()],
-            )
-        })
-    });
-    window.set_update_text(text.unwrap_or_default().into());
+    window.set_update_found(UPDATE.with(|schedule| schedule.borrow().shown().is_some()));
 }
 
 /// Shows the state of the entry for the start at login: the file itself is the state of the switch.
@@ -3056,13 +3678,13 @@ fn show_autostart(window: &MainWindow) {
     let state = autostart::current(&home).unwrap_or(AutostartState::Off);
     window.set_autostart(state == AutostartState::On);
     window.set_autostart_foreign(state == AutostartState::Foreign);
-    let note = if state == AutostartState::Foreign {
-        tr(&Phrase::fill(
+    let note = match state {
+        AutostartState::Foreign => tr(&Phrase::fill(
             Key::SettingsAutostartForeign,
             [Phrase::raw(home_relative(&autostart::path(&home)))],
-        ))
-    } else {
-        SharedString::new()
+        )),
+        AutostartState::On => tk(Key::SettingsAutostartOnNote),
+        AutostartState::Off => tk(Key::SettingsAutostartOffNote),
     };
     window.set_autostart_note(note);
 }
@@ -3139,22 +3761,33 @@ fn show_toast_for(shared: &Shared, text: Phrase, alert: bool, link: String, time
 
 /// Interval of querying `/state` for duration and amount of data.
 const DETAIL_INTERVAL: Duration = Duration::from_secs(5);
+/// While the connection is checked after sleep, the state is asked for every second.
+const WAKE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Queries `/state` every 5 seconds as long as "Connected" is shown and no own action is running.
 /// `/watch` only reports changes of state, not the running amount of data.
 fn start_detail_polling(shared: &Shared) {
     let shared = shared.clone();
     spawn("details", move || {
+        let mut slept = Duration::ZERO;
         loop {
-            thread::sleep(DETAIL_INTERVAL);
+            thread::sleep(WAKE_INTERVAL);
+            slept += WAKE_INTERVAL;
             // The event loop is no longer running: the window is closed.
             if slint::invoke_from_event_loop(|| {}).is_err() {
                 return;
             }
             let poll = {
                 let monitor = lock(&shared.monitor);
-                matches!(monitor.display(), Some(DisplayState::Connected { .. })) && monitor.view().can_switch
+                // After sleep every second, otherwise every few seconds while connected.
+                monitor.wake_checking()
+                    || (slept >= DETAIL_INTERVAL
+                        && matches!(monitor.display(), Some(DisplayState::Connected { .. }))
+                        && monitor.view().can_switch)
             };
+            if slept >= DETAIL_INTERVAL {
+                slept = Duration::ZERO;
+            }
             if !poll {
                 continue;
             }

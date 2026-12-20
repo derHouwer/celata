@@ -231,3 +231,76 @@ fn menue_hat_so_viele_abschnitte_wie_rust_fuellt() {
     );
     assert!(!tray.contains("root.slots"), "root.slots darf nicht mehr vorkommen");
 }
+
+/// `ui/tray.slint` without comment lines.
+fn tray_code() -> String {
+    read("ui/tray.slint")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn nur_der_verbundene_standort_ist_ankreuzbar() {
+    let code = tray_code();
+    let lines: Vec<&str> = code.lines().map(str::trim).collect();
+    let mut pairs = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(expression) = line.strip_prefix("checked: ") {
+            assert!(index > 0, "checked ohne Vorgänger");
+            assert_eq!(
+                lines[index - 1],
+                format!("checkable: {expression}"),
+                "zu `{line}` fehlt unmittelbar davor das gleiche `checkable`"
+            );
+            assert!(expression.ends_with(".current;"), "{line}");
+            pairs += 1;
+        }
+    }
+    // Twelve sections with a single entry and a place each, and the streaming servers.
+    assert_eq!(pairs, 2 * celata::look::MENU_SLOTS + 1);
+    let checkable = lines.iter().filter(|line| line.starts_with("checkable:")).count();
+    assert_eq!(checkable, pairs, "jedes checkable hat sein checked");
+    assert!(!code.contains("checkable: true"), "nie für alle Einträge ankreuzbar");
+}
+
+#[test]
+fn favoriten_tragen_kein_haekchen() {
+    let code = tray_code();
+    let begin = code
+        .find("for f in root.favorites: MenuItem {")
+        .expect("Schleife der Favoriten");
+    let end = begin
+        + code[begin..]
+            .find("\n            }\n")
+            .expect("Ende der Schleife der Favoriten");
+    let block = &code[begin..end];
+    assert!(!block.contains("checkable") && !block.contains("checked"), "{block}");
+}
+
+#[test]
+fn die_marke_im_text_gehoert_nur_dem_erdteil() {
+    let lines = findings("src/look.rs", &["CURRENT_MARK"]);
+    // The constant itself and its one use in `marked`.
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    // Calls of `marked(`, not `fn marked(` and not a longer name such as `search_marked(`.
+    let calls: Vec<String> = program_part("src/look.rs")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| {
+            line.match_indices("marked(").any(|(at, _)| {
+                let before = &line[..at];
+                !before.ends_with("fn ") && !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    let program = program_part("src/look.rs");
+    let call = program
+        .find("marked(continent.name(language)")
+        .expect("Aufruf beim Erdteil");
+    let function = program[..call].rfind("pub fn ").expect("umgebende Funktion");
+    assert!(program[function..].starts_with("pub fn menu_continents("));
+}

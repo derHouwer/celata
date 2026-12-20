@@ -9,7 +9,7 @@ import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     AppearanceButton, Card, CommandBox, ConfirmDialog, DonationCard, DonationTexts, HideButton, NavItem,
-    PrimaryButton, SecondaryButton, StatusDot, Toast,
+    PrimaryButton, SecondaryButton, StatusDot, Toast, VersionLine,
 } from "widgets.slint";
 import { LocationItem, LocationsView } from "locations.slint";
 import { DetailsRow, FavoriteItem, HintRow, OverviewView } from "overview.slint";
@@ -115,6 +115,13 @@ export component MainWindow inherits Window {
     in-out property <string> search-text;
     in-out property <string> selected-host;
     in-out property <string> selected-name;
+    // Response time (feature 025). `latency-host` is the location the value belongs to; both texts are empty while
+    // nothing is to be shown. `latency-spoken` is the sentence for screen readers. `location-host` is the host of
+    // the location shown in the overview (empty for "Best location").
+    in property <string> latency-host;
+    in property <string> latency-text;
+    in property <string> latency-spoken;
+    in property <string> location-host;
 
     // Settings
     in property <SettingsForm> settings;
@@ -151,9 +158,11 @@ export component MainWindow inherits Window {
     in property <bool> autostart;
     in property <bool> autostart-foreign;
     in property <string> autostart-note;
+    in property <string> kill-switch-note;
     in property <bool> tray-shown: true;
-    // The icon is surely in the system tray: only then the header offers to hide the window. Unlike
-    // `tray-shown`, which only serves the page of settings, it starts out false.
+    // The icon is surely in the system tray: only then the header offers to hide the window, and only while
+    // "Keep running after closing" is off (with it on, closing does the same). Unlike `tray-shown`, which only
+    // serves the page of settings, it starts out false.
     in property <bool> tray-present: false;
     callback hide-to-tray();
     in property <bool> update-check;
@@ -206,8 +215,8 @@ export component MainWindow inherits Window {
     in property <string> about-version;
     // "Project page": Rust opens the fixed address with `xdg-open`.
     callback open-project();
-    // Hint about a new version in the overview; empty without one.
-    in property <string> update-text;
+    // A newer version was found: "Update available" in the sidebar. The link opens the releases page.
+    in property <bool> update-found;
     callback open-update();
     // Start of the service in the status card (`StatusView`)
     in property <bool> start-button-visible;
@@ -217,6 +226,10 @@ export component MainWindow inherits Window {
     in property <bool> guide-link-visible;
     callback start-service-clicked();
     callback setup-guide-clicked();
+    // After restoring failed (`StatusView`): the reason and the buttons "Try again" and "Choose another location"
+    in property <string> restore-reason;
+    in property <bool> restore-buttons-visible;
+    callback retry-restore-clicked();
     // Only in the user interface: open "Locations"
     callback open-locations();
     open-locations => {
@@ -256,8 +269,9 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
                 }
 
-                // First stops of the Tab key: these buttons come before the sidebar in the tree.
-                if root.tray-present: VerticalLayout {
+                // First stops of the Tab key: these buttons come before the sidebar in the tree. Hiding is offered
+                // only where closing would not already do it.
+                if root.tray-present && !root.keep-running: VerticalLayout {
                     alignment: center;
                     HideButton {
                         clicked => {
@@ -343,6 +357,7 @@ export component MainWindow inherits Window {
                     // title.
                     HorizontalLayout {
                         padding: 16px;
+                        padding-bottom: 6px;
                         spacing: 10px;
 
                         VerticalLayout {
@@ -361,6 +376,16 @@ export component MainWindow inherits Window {
                             wrap: word-wrap;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
+                        }
+                    }
+
+                    // Version of Celata under the state; with a newer version found also the link to the
+                    // releases. Both come from properties that exist already.
+                    VersionLine {
+                        version: root.about-version;
+                        update: root.update-found;
+                        open-update => {
+                            root.open-update();
                         }
                     }
                 }
@@ -391,6 +416,10 @@ export component MainWindow inherits Window {
                             can-connect: root.can-connect;
                             can-switch: root.can-switch;
                             connected-host: root.connected-host;
+                            latency-host: root.latency-host;
+                            latency-text: root.latency-text;
+                            latency-spoken: root.latency-spoken;
+                            location-host: root.location-host;
                             favorites: root.favorites;
                             main-label: root.main-label;
                             main-action: root.main-action;
@@ -427,15 +456,16 @@ export component MainWindow inherits Window {
                             selection-changed(host) => {
                                 root.selection-changed(host);
                             }
-                            update-text: root.update-text;
-                            open-update => {
-                                root.open-update();
-                            }
                             start-button-visible: root.start-button-visible;
                             start-button-busy: root.start-button-busy;
                             fix-rule-visible: root.fix-rule-visible;
                             fix-rule-command: root.fix-rule-command;
                             guide-link-visible: root.guide-link-visible;
+                            restore-reason: root.restore-reason;
+                            restore-buttons-visible: root.restore-buttons-visible;
+                            retry-restore-clicked => {
+                                root.retry-restore-clicked();
+                            }
                             start-service-clicked => {
                                 root.start-service-clicked();
                             }
@@ -473,6 +503,7 @@ export component MainWindow inherits Window {
                             autostart: root.autostart;
                             autostart-foreign: root.autostart-foreign;
                             autostart-note: root.autostart-note;
+                            kill-switch-note: root.kill-switch-note;
                             tray-shown: root.tray-shown;
                             update-check: root.update-check;
                             notifications-toggled(on) => {
@@ -534,6 +565,9 @@ export component MainWindow inherits Window {
                         can-disconnect: root.can-disconnect;
                         can-switch: root.can-switch;
                         connected-host: root.connected-host;
+                        latency-host: root.latency-host;
+                        latency-text: root.latency-text;
+                        latency-spoken: root.latency-spoken;
                         switching: root.switching;
                         search-text <=> root.search-text;
                         selected-host <=> root.selected-host;

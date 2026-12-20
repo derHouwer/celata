@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod about;
+pub mod arrival;
 pub mod autostart;
 pub mod background;
 pub mod best;
@@ -22,12 +23,16 @@ pub mod front;
 pub mod i18n;
 pub mod instance;
 pub mod killswitch;
+pub mod latency;
 pub mod look;
 pub mod names;
 pub mod net;
+pub mod netready;
 pub mod notify;
 pub mod presence;
+pub mod probe;
 pub mod process;
+pub mod protection;
 pub mod servers;
 pub mod settings;
 pub mod state;
@@ -38,4 +43,5 @@ pub mod trayicon;
 pub mod unblock;
 pub mod unit;
 pub mod update;
+pub mod wake;
 pub mod zone;

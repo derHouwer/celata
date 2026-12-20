@@ -1609,3 +1609,93 @@ export component ExpandArrow {
         border-color: Theme.focus;
     }
 }
+
+// Bottom of the sidebar: the version of Celata, and with a newer version found the link "Update available" in a
+// line of its own. It takes no free space (`vertical-stretch: 0`) and is indented like the state text above it.
+// The version is only text and takes no focus; the link is a button for screen readers and for the keyboard.
+// Slint has no underline for text, so a thin line below the text is drawn. The link has fixed measures taken from
+// its text, so that the line does not slide down when the line gets more room. White on the blue of the sidebar
+// reaches only 4.68 : 1, so the version is kept back by size and weight, not by a dimmer colour.
+export component VersionLine inherits VerticalLayout {
+    in property <string> version;
+    in property <bool> update;
+    callback open-update();
+
+    vertical-stretch: 0;
+    padding-left: 44px;
+    padding-right: 16px;
+    padding-bottom: 12px;
+    spacing: 0px;
+
+    Text {
+        text: root.version;
+        font-size: 11px;
+        font-weight: 400;
+        color: Theme.on-dark;
+        wrap: word-wrap;
+        accessible-role: text;
+    }
+
+    // Shown and hidden with `visible`/`height`: the text may wrap.
+    link-area := Rectangle {
+        visible: root.update;
+        height: root.update ? link-text.height + 11px : 0px;
+        vertical-stretch: 0;
+        accessible-role: button;
+        accessible-label: @tr("Update available");
+        accessible-action-default => {
+            root.open-update();
+        }
+
+        focus := FocusScope {
+            enabled: root.update;
+            key-pressed(event) => {
+                if (event.text == " " || event.text == Key.Return) {
+                    root.open-update();
+                    return accept;
+                }
+                return reject;
+            }
+
+            link-text := Text {
+                text: @tr("Update available");
+                x: 0px;
+                y: 6px;
+                width: min(self.preferred-width, parent.width);
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.on-dark;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+
+            // The underline
+            Rectangle {
+                x: 0px;
+                y: link-text.y + link-text.height;
+                width: link-text.width;
+                height: 1px;
+                background: Theme.on-dark;
+            }
+
+            TouchArea {
+                x: -4px;
+                width: parent.width + 4px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.open-update();
+                }
+            }
+        }
+
+        if focus.has-focus: Rectangle {
+            x: -4px;
+            y: 2px;
+            width: link-text.width + 8px;
+            height: link-area.height - 2px;
+            border-radius: 4px;
+            border-width: 2px;
+            border-color: Theme.on-dark;
+        }
+    }
+}

@@ -29,6 +29,19 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.10.0" date="2026-12-20">
+      <description>
+        <p>New in this version:</p>
+        <ul>
+          <li>Restore the connection after a restart when Start at login and the kill switch are on</li>
+          <li>Show the response time of a single location</li>
+          <li>Show the running version in the sidebar</li>
+          <li>Show a check mark at the connected location in the tray menu</li>
+          <li>Show the overview after connecting or switching from the location list or the tray menu</li>
+          <li>Update serde_json and replace yanked crate versions</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.9.1" date="2026-12-04">
       <description>
         <p>New in this version:</p>

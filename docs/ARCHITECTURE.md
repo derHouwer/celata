@@ -50,6 +50,8 @@ window.
 | `unit` | Starting the service through systemd when Celata needs it: the decision before a start (state of the unit, group of the process), the meaning of the answers, the progress of a start, the command for the rule for polkit. The only module that talks to the system bus; it only ever calls `StartUnit` for `celata-hide.me.service`, never stops, restarts, enables or disables it, and asks for a password only after the button "Start service". |
 | `switch` | Switching to another server while connected, and reconnecting after a change of settings: disconnect, configure, connect, and the way back to the previous server if the new one fails. |
 | `killswitch` | Recognizes a blocked internet connection from the routing table of the service, read with `ip`. |
+| `latency` | The response time of a location: when to measure and which value counts (clicks, the display after connecting, the 5-minute rule, one measurement at a time) and the text of the value. Pure logic with a clock that is passed in: no network, no files, no environment, no processes, no window. |
+| `probe` | Sending the requests of a measurement: the only place with a socket for it. At most three TCP connection requests, each closed at once without data; before every request it checks that the display and the order still stand, that the internet is not blocked (without a connection) and that the way to the peer leads over the tunnel (with a connection). |
 | `settings` | The settings of the hide.me service that Celata manages: validation, the settings file, what is sent with `POST /configuration`, warnings and hints. The service forgets its configuration on every restart, so Celata stores the settings itself and sends them before every connection. |
 | `servers` | The public server list of hide.me: fetching, validating, caching. |
 | `streaming` | A fixed table of streaming servers and the check at start that each name still exists. |
@@ -68,9 +70,12 @@ window.
 | `notify` | Which change of state is worth a desktop notification and its text (country and place, never a host name), and the thread that sends it on the session bus. |
 | `autostart` | The own entry in `~/.config/autostart` for "Start at login"; the file itself is the state of the switch, a foreign entry is never touched. |
 | `instance` | Only one running window: a name on the session bus with the single method `Activate()`; a second start calls it and ends. |
+| `protection` | The protection after a restart: the remembered choice (a location or "Best location") in `~/.config/celata/schutz.json`, which is the whole state; the decision at start from file, "Start at login" and the kill switch. |
+| `netready` | Is a network ready: a default route over a real interface, read with `ip -j route show default`. |
+| `wake` | Did the computer sleep: the clock since boot (`/proc/uptime`) keeps running during sleep, the clock of the program does not. |
 | `unblock` | `celata --unblock`: lifts a block like "Unblock internet" in the window, without the window. |
 | `update` | The optional check for a new version (off by default): parsing the answer of GitHub, the daily schedule, never past a block. |
-| `about` | The addresses of the project page and of the setup guide, and the version line for "About Celata". |
+| `about` | The addresses of the project page and of the setup guide, and the version line for "About Celata" and for the bottom of the sidebar. |
 | `i18n` | Languages and texts. Every visible text from Rust is a `Key` with one text per language; a missing text is a compile error. Stored messages are `Phrase`s and are translated only when shown. |
 | `names`, `flags` | Country codes and the embedded flag images. |
 | `net` | The one way Celata fetches public data: HTTPS only, limited in time and size. |
@@ -96,14 +101,25 @@ avoided:
   Celata keeps running with its icon. Every way of quitting goes through one function that hides window and icon
   and stops the loop.
 - The menu of the tray icon is built from the same parts as the window and handed over only when it changed.
+- Restoring the protection after a restart: at start `protection::at_start` decides from the file and the two
+  settings; the `Monitor` then waits for the first answer of the service and holds back every request of its own
+  (list of locations, streaming names, check for a new version) until the block stands. The thread "restore"
+  sets the block (`/route`, like "Block internet"), waits for a default route (at most 60 seconds), resolves the
+  choice from the stored list and connects once (`/connect`, never `/destroy`); the `Monitor` keeps the time
+  limits and the display. A failure leaves the block and shows its reason; nothing is tried again without the
+  user. Every way of ending the connection by the user (disconnect, unblock, `--unblock`, switching off one of
+  the two settings) deletes the file before it calls the service. After sleep (`wake`) the display
+  "Checking connection after sleep …" lasts until the counter of received bytes or the time of connecting
+  changes; Celata sends nothing to the service for it.
 - Under Wayland a program can neither raise nor focus its own window; the usual calls do nothing there. A window
   without focus is therefore brought to the front by hiding it and showing it anew (`front`): the desktop gets a
   new window and gives it the focus, while page, scroll positions and open dialogs stay. Celata waits 300 ms
   first, because an open menu of the desktop holds the focus for a moment. All ways to the window go through
   `bring_window_back`; `show_window` is the only place that shows it after the start, `mark_hidden` the only one
   that notes it as hidden and remembers size and maximised state.
-- The button "Hide to system tray" in the top bar exists only while the icon is surely there. Hiding changes
-  nothing else and sends nothing to the service.
+- The button "Hide to system tray" in the top bar exists only while the icon is surely there and "Keep running
+  after closing" is off (with it on, closing hides the window the same way). Hiding changes nothing else and
+  sends nothing to the service.
 - Closing while the internet is blocked asks whether to lift the block. Only that explicit answer sends
   `/destroy` (`Monitor::begin_close_unblock`), and Celata ends only if it succeeds.
 - A question opened from the tray menu brings the window to the front; one that arises in the window itself
@@ -159,11 +175,13 @@ never uses `GET /serverList` (it overwrites the configuration of the service).
 | Group `celata` → service | Anything the service offers | Outside Celata's control: the service does not check its callers. See [SECURITY.md](../SECURITY.md). |
 | Celata → systemd | Start of `celata-hide.me.service` (`StartUnit` with the job mode `fail`) and reading its state, over the system bus | Never a stop, restart, enabling or disabling. Whether the start is allowed decides polkit after `49-celata.rules` (only starting this unit, only members of `celata` in an active session at the computer). Without the rule only the button "Start service" lets the system ask for the password; Celata never sees it. One connection per operation, a 25 second limit (300 seconds with the password prompt), no signals. |
 | Internet → Celata | The public server list | HTTPS only, certificate checked, limited in size and time, every entry validated, text cleaned. |
-| Celata → internet | The request for the list; name lookups of server names; with "Check for new versions" switched on, one request to the GitHub API at start and once a day | Nothing else. No telemetry. The version check sends nothing but the request, uses only three numbers of the answer, and never runs while the internet is blocked. |
+| Celata → internet | The request for the list; name lookups of server names; with "Check for new versions" switched on, one request to the GitHub API at start and once a day; for the response time of a location at most three TCP connection requests per measurement (see below) | Nothing else. No telemetry. The version check sends nothing but the request, uses only three numbers of the answer, and never runs while the internet is blocked. |
+| Celata → location | The response time: without a connection at most three TCP connection requests to the service port of the location you picked (after one name lookup by the system), with a connection at most three to port 53 of the peer inside the tunnel | Only on a trigger (a click on a single location, connecting, opening the overview after five minutes, and similar), never continuously; closed at once, no data; checked before every request (display unchanged, not blocked, the way leads over the tunnel); nothing stored or logged. |
 | Celata ↔ session bus | Presence of the tray icon, desktop notifications, the name `io.github.derhouwer.Celata` with `Activate()`, the menu of the tray icon (offered by Slint) | Only the session bus of the user, never the system bus; every call with a two second limit, from threads of its own. `Activate()` only brings the window back. Menu and notifications never contain host names or addresses, but every program of the session can read them. |
 | Celata → system tools | `ip` (read routes), `systemctl show` (read the state of the unit), `xdg-open` (open the donation page, the project page or the releases page) | Fixed arguments, no shell. Nothing is run with privileges. |
 | Files in the user's directories | Settings, cached lists, desktop entry, autostart entry | Written atomically with exact permissions (settings `0600`); read with a size limit; damaged files fall back to defaults. |
 | Local system files | `/run/systemd/resolve`, `/etc/nsswitch.conf`, `/etc/resolv.conf` | Read only, with a size limit, for the DNS hint. |
+| Local system files | `/proc/uptime` | Read only, once a second, to recognise sleep. |
 | Local system files | `/proc/self/status`, `/etc/group` | Read only, before a start of the service, to know whether the process is in the group `celata`. |
 | Local system files | `/etc/localtime` (link), `/etc/timezone`, `/usr/share/zoneinfo/{zone.tab, zone1970.tab, tzdata.zi}`, the variables `TZ`, `LC_ALL`, `LC_MESSAGES`, `LANG` | Read only, with a size limit, when connecting through "Best location"; the result is not kept. |
 
@@ -172,6 +190,7 @@ never uses `GET /serverList` (it overwrites the configuration of the service).
 | Path | Content |
 |---|---|
 | `~/.config/celata/einstellungen.json` | Settings (mode `0600`). Never contains credentials. |
+| `~/.config/celata/schutz.json` | The remembered choice for the protection after a restart: a location or "Best location" and the time (mode `0600`). Deleted when you disconnect or unblock. |
 | `~/.cache/celata/` | Cached public lists and the record of the settings last applied to the service |
 | `~/.local/share/applications/celata.desktop`, `~/.local/share/icons/hicolor/scalable/apps/celata.svg` | Only when Celata was not installed from a package |
 | `~/.config/autostart/celata.desktop` | Only while "Start at login" is on (mode `0644`) |
@@ -188,6 +207,9 @@ never uses `GET /serverList` (it overwrites the configuration of the service).
   `tests/spendenhinweis.rs` that only `src/donation.rs` knows the donation link, `tests/bester_standort.rs`
   and `tests/symbolmenue.rs` that "Best location", the tray menu and the work in the background send nothing
   into the network and that only the version check asks GitHub.
+- `tests/antwortzeit.rs` checks that only `src/probe.rs` opens a connection for the response time, that it checks
+  before every request and sends at most three, that the logic in `src/latency.rs` knows no network, and that the tray menu, the
+  notifications and the favorites never show the value.
 - `tests/dienststart.rs` checks the start of the service: only `src/unit.rs` talks to the system bus, nothing
   stops, restarts, enables or disables the service, the password prompt is allowed in exactly one place, and
   the rule for polkit allows only starting this one unit.

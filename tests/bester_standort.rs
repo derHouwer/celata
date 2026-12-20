@@ -180,17 +180,20 @@ fn function_body<'a>(text: &'a str, name: &str) -> (usize, &'a str) {
 #[test]
 fn ort_wird_nur_beim_verbinden_ermittelt() {
     let main = read("src/main.rs");
+    // Two places, both a connect: the click and the restoring after a restart.
     assert_eq!(
         main.matches("system_origin").count(),
-        1,
-        "genau eine Fundstelle in src/main.rs"
+        2,
+        "genau zwei Fundstellen in src/main.rs"
     );
-    let (start, body) = function_body(&main, "start_connect");
-    let index = main.find("system_origin").unwrap();
-    assert!(
-        index > start && index < start + body.len(),
-        "zone::system_origin steht nicht im Rumpf von fn start_connect"
-    );
+    for name in ["start_connect", "restore_hosts"] {
+        let (start, body) = function_body(&main, name);
+        let inside = main
+            .match_indices("system_origin")
+            .filter(|(index, _)| *index > start && *index < start + body.len())
+            .count();
+        assert_eq!(inside, 1, "zone::system_origin steht nicht im Rumpf von fn {name}");
+    }
     // No other file calls it.
     let mut files = Vec::new();
     rust_files(&root().join("src"), &mut files);

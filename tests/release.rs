@@ -948,11 +948,11 @@ fn readme_and_release_notes_stay_short() {
         (2..=50).contains(&lines),
         "CHANGELOG.md: the newest entry has {lines} lines, at most 50"
     );
+    // The rule itself is an internal note of the maintainer and is not shipped.
     for (file, content) in [("README.md", &readme), ("CHANGELOG.md", &changelog)] {
-        let flat = content.replace("\n> ", " ");
         assert!(
-            flat.contains("**Documentation rule:** The README and the release notes stay short."),
-            "{file} lacks the documentation rule"
+            !content.contains("Documentation rule"),
+            "{file} contains the internal documentation rule"
         );
     }
 }

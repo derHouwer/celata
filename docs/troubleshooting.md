@@ -46,6 +46,15 @@ ReadWritePaths=
 ReadWritePaths=/opt/hide.me /etc -/run/systemd/resolve
 ```
 
+**After a restart the internet is blocked**
+Celata restores a connection after login ([Protection after a restart](usage.md#protection-after-a-restart)).
+The status card names the reason: no network within 60 seconds, "Best location" has no stored server list, the
+last location is gone, or the service refused the connection (for example an expired subscription). Choose
+"Try again" or "Choose another location", or lift the block: "Unblock internet" in the window, or in a terminal
+`celata --unblock`; if Celata does not start, `sudo systemctl stop celata-hide.me.service` lifts it too. At a WiFi
+with a login page, lift the block first, log in, then connect. To end the restoring for good, switch off
+"Start at login" or the kill switch, or disconnect.
+
 **"No permission"**
 Your account is not in the group `celata`, or you have not logged in again since you added it. Check with
 `id -nG`; the list must contain `celata`.
@@ -55,7 +64,7 @@ Start `celata` in a terminal and read the message. "Celata needs a graphical ses
 Wayland nor an X11 session was found.
 
 **Celata warns about the version of the hide.me client**
-Celata 0.9.1 is tested with version 0.9.14 only. With another version, settings may be ignored silently.
+Celata 0.10.0 is tested with version 0.9.14 only. With another version, settings may be ignored silently.
 
 **The service log**
 

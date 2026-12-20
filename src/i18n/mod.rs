@@ -463,6 +463,45 @@ keys! {
     StartFailedText,
     StartNoPromptNotice,
     SetupGuideBlockedNotice,
+
+    // --- Protection after a restart (feature 021) ---
+    StateRestoringBlockingTitle,
+    StateRestoringBlockingText,
+    StateRestoringNetworkTitle,
+    StateRestoringNetworkText,
+    StateRestoringTitle,
+    StateRestoringText,
+    StateWakeCheckTitle,
+    StateWakeCheckText,
+    StateWakeCheckShort,
+    RestoreFailedNoNetwork,
+    RestoreFailedNoList,
+    RestoreFailedChoiceGone,
+    /// {0} is the reason.
+    RestoreFailedConnect,
+    /// {0} is the reason.
+    RestoreFailedBlock,
+    RestoreBlockTimeout,
+    RestoreUnprotected,
+    RestoreRetryButton,
+    RestoreChooseButton,
+    NotifyRestoreStarted,
+    /// {0} is the place.
+    NotifyRestored,
+    NotifyRestoreFailed,
+    NotifyRestoreImpossible,
+    CliProtectionEnded,
+    /// {0} is the reason.
+    CliProtectionFailed,
+    SettingsAutostartOnNote,
+    SettingsAutostartOffNote,
+    SettingsKillSwitchOffNote,
+
+    // --- Response time of a location ---
+    /// Stands in place of a number when the location did not answer.
+    LatencyNoAnswer,
+    /// For screen readers; {0} is the value as it is shown ("24 ms").
+    LatencySpoken,
     // END OF KEYS (marker: add new keys before this line)
 }
 

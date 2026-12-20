@@ -2,12 +2,12 @@
 
 ## Status
 
-Version 0.9.1 is the third public version, after 0.8.1 and 0.9.0. It adds the button "Hide to system tray",
-offers to unblock the internet while closing, and brings a covered window to the front; see the
+Version 0.10.0 is the fourth public version, after 0.8.1, 0.9.0 and 0.9.1. It restores your connection after a
+restart, shows the response time of a location and puts the version in the sidebar; see the
 [changelog](../CHANGELOG.md). If you use 0.8.1, see [Updating from 0.8.1](updating.md#updating-from-081).
 
-- Version 0.8.1 has been through a structured self-review of all hand-written code; the changes of version 0.9.0
-  and of version 0.9.1 have each been through a security review of their own, all with automated tools and an AI
+- Version 0.8.1 has been through a structured self-review of all hand-written code; the changes of versions
+  0.9.0, 0.9.1 and 0.10.0 have each been through a security review of their own, all with automated tools and an AI
   assistant.
 - Celata has been used day to day on one system only (Fedora 44 family with KDE Plasma on Wayland). On the
   other systems it has been built, installed and started, but not used with a real VPN connection. See

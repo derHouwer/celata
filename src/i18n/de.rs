@@ -429,7 +429,7 @@ pub(super) fn text(key: Key) -> &'static str {
 
         // --- Command line (cli.rs, unblock.rs, feature 014) ---
         Key::CliHelp => {
-            "Aufruf: celata [OPTION]\n\nOhne Option öffnet Celata sein Fenster.\n\n  --version      Gibt die Version aus.\n  --unblock      Hebt die Internet-Sperre auf, ohne das Fenster zu öffnen.\n  --polkit-rule  Gibt die Regel aus, mit der Mitglieder der Gruppe celata den Dienst starten dürfen.\n  --help         Zeigt diese Hilfe."
+            "Aufruf: celata [OPTION]\n\nOhne Option öffnet Celata sein Fenster.\n\n  --version      Gibt die Version aus.\n  --unblock      Hebt die Internet-Sperre auf, ohne das Fenster zu öffnen. Beendet auch den Schutz nach einem Neustart.\n  --polkit-rule  Gibt die Regel aus, mit der Mitglieder der Gruppe celata den Dienst starten dürfen.\n  --help         Zeigt diese Hilfe."
         }
         Key::CliUnknown => "Unbekannte Option: {0}. Siehe celata --help.",
         Key::CliFreed => "Internet freigegeben.",
@@ -472,7 +472,52 @@ pub(super) fn text(key: Key) -> &'static str {
              VPN-Verbindung besteht."
         }
         Key::StartFailedTitle => "Dienst startet nicht",
-        // END OF KEYS (marker: add new texts before this line)
+        Key::StateRestoringBlockingTitle => "Sperre wird gesetzt …",
+        Key::StateRestoringBlockingText => "Celata sperrt das Internet, bevor es deine VPN-Verbindung wiederherstellt.",
+        Key::StateRestoringNetworkTitle => "Warte auf Netzwerk\u{a0}…",
+        Key::StateRestoringNetworkText => {
+            "Das Internet ist gesperrt. Celata verbindet, sobald ein Netzwerk bereit ist (höchstens 60 Sekunden)."
+        }
+        Key::StateRestoringTitle => "Verbindung wird wiederhergestellt\u{a0}…",
+        Key::StateRestoringText => "Das Internet ist gesperrt, bis die VPN-Verbindung wiederhergestellt ist.",
+        Key::StateWakeCheckTitle => "Verbindung wird nach dem Ruhezustand geprüft\u{a0}…",
+        Key::StateWakeCheckText => {
+            "Nach dem Ruhezustand prüft Celata, ob der VPN-Tunnel wieder Daten durchlässt. Bis dahin geht das \
+             Internet womöglich nicht."
+        }
+        Key::StateWakeCheckShort => "Verbindung wird geprüft\u{a0}…",
+        Key::RestoreFailedNoNetwork => "Innerhalb von 60 Sekunden wurde kein Netzwerk gefunden.",
+        Key::RestoreFailedNoList => "„Bester Standort“ braucht die Serverliste, und es ist keine gespeichert.",
+        Key::RestoreFailedChoiceGone => "Der letzte Standort ist nicht mehr verfügbar.",
+        Key::RestoreFailedConnect => "Verbindung konnte nicht wiederhergestellt werden: {0}",
+        Key::RestoreFailedBlock => "Celata konnte das Internet nicht sperren. Deine Verbindung ist nicht geschützt.",
+        Key::RestoreBlockTimeout => "Die Sperre ist nicht innerhalb von 10 Sekunden entstanden.",
+        Key::RestoreUnprotected => "Das Internet ist nicht geschützt.",
+        Key::RestoreRetryButton => "Erneut versuchen",
+        Key::RestoreChooseButton => "Anderen Standort wählen",
+        Key::NotifyRestoreStarted => {
+            "Celata stellt deine VPN-Verbindung wieder her. Bis dahin ist das Internet gesperrt."
+        }
+        Key::NotifyRestored => "VPN-Verbindung wiederhergestellt: {0}.",
+        Key::NotifyRestoreFailed => {
+            "VPN-Verbindung konnte nicht wiederhergestellt werden. Das Internet bleibt gesperrt."
+        }
+        Key::NotifyRestoreImpossible => {
+            "Celata konnte das Internet nicht sperren. Deine Verbindung ist nicht geschützt."
+        }
+        Key::CliProtectionEnded => "Schutz nach Neustart beendet.",
+        Key::CliProtectionFailed => "Schutz nach Neustart konnte nicht beendet werden. {0}",
+        Key::SettingsAutostartOnNote => {
+            "Warst du verbunden und hast nicht getrennt, sperrt Celata das Internet und stellt die Verbindung \
+             wieder her. Der Schutz beginnt erst mit der Anmeldung, vorher ist das Internet offen. Dafür muss \
+             „Internet-Sperre“ an sein. „Trennen“ oder „Sperre aufheben“ beendet ihn."
+        }
+        Key::SettingsAutostartOffNote => "Nach einem Neustart wird keine Verbindung wiederhergestellt.",
+        Key::SettingsKillSwitchOffNote => {
+            "Ohne Internet-Sperre stellt Celata nach einem Neustart keine Verbindung wieder her."
+        }
+        Key::LatencyNoAnswer => "Keine Antwort",
+        Key::LatencySpoken => "Antwortzeit: {0}", // END OF KEYS (marker: add new texts before this line)
     }
 }
 

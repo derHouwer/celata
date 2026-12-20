@@ -92,6 +92,37 @@ pub fn unblock(service: &impl Service, read_routes: impl Fn() -> io::Result<bool
     }
 }
 
+/// Output and exit code of `--unblock` including the end of the protection after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub text: String,
+    pub code: u8,
+}
+
+impl Report {
+    /// Goes to standard output (success) or standard error.
+    pub fn is_success(&self) -> bool {
+        self.code == 0
+    }
+}
+
+/// The message about the block, then one line about the protection after a restart: `protection` is the result of
+/// `protection::forget()`, which `--unblock` calls first in every case. Failing to end it makes the exit code 1,
+/// but the block was lifted regardless: the way out stays open.
+pub fn report(outcome: &UnblockOutcome, protection: &io::Result<()>, language: Language) -> Report {
+    let line = match protection {
+        Ok(()) => i18n::text(language, Key::CliProtectionEnded).to_owned(),
+        Err(error) => Phrase::fill(Key::CliProtectionFailed, [Phrase::raw(error.to_string())])
+            .render(language)
+            .trim_end()
+            .to_owned(),
+    };
+    Report {
+        text: format!("{}\n{line}", message(outcome, language)),
+        code: exit_code(outcome).max(u8::from(protection.is_err())),
+    }
+}
+
 /// 0 when the internet is free afterwards, 1 otherwise.
 pub fn exit_code(outcome: &UnblockOutcome) -> u8 {
     match outcome {
@@ -274,5 +305,45 @@ mod tests {
         let text = message(&UnblockOutcome::Failed(Error::NotRunning.phrase()), Language::De);
         assert!(text.starts_with("Die Sperre ließ sich nicht aufheben. "), "{text}");
         assert!(is_success(&UnblockOutcome::Freed));
+    }
+    #[test]
+    fn report_names_the_end_of_the_protection_in_both_languages() {
+        for (outcome, first) in [
+            (UnblockOutcome::Freed, "Internet unblocked."),
+            (UnblockOutcome::NotBlocked, "The internet is not blocked."),
+        ] {
+            let report = report(&outcome, &Ok(()), Language::En);
+            assert_eq!(report.text, format!("{first}\nProtection after restart ended."));
+            assert_eq!(report.code, 0);
+            assert!(report.is_success());
+        }
+        let report = report(&UnblockOutcome::Freed, &Ok(()), Language::De);
+        assert_eq!(report.text, "Internet freigegeben.\nSchutz nach Neustart beendet.");
+    }
+
+    #[test]
+    fn report_a_file_that_cannot_be_removed_is_exit_code_one_but_the_block_is_lifted() {
+        let error = Err(io::Error::other("Permission denied"));
+        let report = report(&UnblockOutcome::Freed, &error, Language::En);
+        assert_eq!(report.code, 1);
+        assert!(!report.is_success());
+        assert!(report.text.starts_with("Internet unblocked.\n"));
+        assert!(report.text.contains("could not be ended"));
+        assert!(report.text.contains("Permission denied"));
+    }
+
+    #[test]
+    fn report_a_failed_unblock_keeps_its_code_and_the_emergency_exit() {
+        let failed = UnblockOutcome::Failed(Phrase::raw("refused"));
+        let report = report(&failed, &Ok(()), Language::En);
+        assert_eq!(report.code, 1);
+        assert!(report.text.contains("sudo systemctl stop celata-hide.me.service"));
+        assert!(report.text.ends_with("Protection after restart ended."));
+    }
+
+    #[test]
+    fn help_says_that_unblock_ends_the_protection() {
+        assert!(crate::cli::help_text(Language::En).contains("ends the protection after a restart"));
+        assert!(crate::cli::help_text(Language::De).contains("Schutz nach einem Neustart"));
     }
 }

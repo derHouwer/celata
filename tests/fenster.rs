@@ -175,17 +175,31 @@ fn die_schrift_bleibt_die_serifenlose_des_systems() {
 }
 
 #[test]
-fn der_knopf_steht_nur_bei_sichtbarem_symbol_im_kopfstreifen() {
+fn der_knopf_steht_nur_bei_sichtbarem_symbol_und_ohne_weiterlaufen_im_kopfstreifen() {
     let main = code("ui/main.slint");
     assert!(main.contains("in property <bool> tray-present: false;"));
+    assert!(main.contains("in property <bool> keep-running;"));
+    // With "Keep running after closing" on, closing hides the window the same way: no second button for it.
+    let start = "if root.tray-present && !root.keep-running: VerticalLayout {";
     let hide = main.find("HideButton {").expect("HideButton fehlt im Kopfstreifen");
-    let condition = main
-        .find("if root.tray-present: VerticalLayout {")
-        .expect("Bedingung fehlt");
-    assert!(block(&main, "if root.tray-present: VerticalLayout {").contains("root.hide-to-tray();"));
+    let condition = main.find(start).expect("Bedingung fehlt");
+    assert!(block(&main, start).contains("root.hide-to-tray();"));
     assert!(condition < hide);
     assert!(hide < main.find("AppearanceButton {").expect("AppearanceButton fehlt"));
     assert_eq!(main.matches("HideButton {").count(), 1);
+}
+
+#[test]
+fn der_knopf_folgt_dem_schalter_ohne_neustart() {
+    let main = code("src/main.rs");
+    let application = block(&main, "fn connect_application(");
+    assert!(application.contains("window.set_keep_running(store.app.keep_running);"));
+    let toggled = application
+        .find("window.on_keep_running_toggled(")
+        .expect("on_keep_running_toggled fehlt");
+    let rest = &application[toggled..];
+    let end = rest.find("    });").expect("Ende der Closure fehlt");
+    assert!(rest[..end].contains("window.set_keep_running(on);"));
 }
 
 #[test]

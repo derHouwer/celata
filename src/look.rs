@@ -14,9 +14,10 @@ use crate::continent::{self, Continent};
 use crate::daemon::ServiceState;
 use crate::favorites;
 use crate::i18n::{self, Key, Language, Phrase};
+use crate::latency;
 use crate::names;
 use crate::servers::{self, Country};
-use crate::state::{DisplayState, StatusView};
+use crate::state::{DisplayState, RestoreStep, StatusView};
 use crate::streaming::{self, StreamingServer};
 
 /// Colour of the status dot.
@@ -40,6 +41,15 @@ impl Tone {
     }
 }
 
+/// The title as shown in the narrow places (sidebar, hint at the icon): states with a long title have a short
+/// one.
+pub fn short_title(title: Key) -> Key {
+    match title {
+        Key::StateWakeCheckTitle => Key::StateWakeCheckShort,
+        other => other,
+    }
+}
+
 /// Colour of the status dot for the display state. `None` means "Checking status …".
 pub fn tone(display: Option<&DisplayState>) -> Tone {
     let Some(display) = display else { return Tone::Idle };
@@ -50,10 +60,17 @@ pub fn tone(display: Option<&DisplayState>) -> Tone {
         | DisplayState::Disconnecting
         | DisplayState::Switching { .. }
         | DisplayState::Reapplying { .. }
+        | DisplayState::Restoring {
+            step: RestoreStep::Blocking,
+        }
+        | DisplayState::WakeCheck
         | DisplayState::ServiceStarting { blocked: false } => Tone::Busy,
         DisplayState::Connected { .. } => Tone::Ok,
         DisplayState::ConnectingBlocked
         | DisplayState::Blocked
+        | DisplayState::Restoring {
+            step: RestoreStep::WaitingForNetwork | RestoreStep::Connecting,
+        }
         | DisplayState::ServiceUnreachableBlocked
         | DisplayState::ServiceUnreachable
         | DisplayState::NoPermission
@@ -99,8 +116,16 @@ pub fn state_color(display: Option<&DisplayState>) -> StateColor {
         DisplayState::Blocked
         | DisplayState::ConnectingBlocked
         | DisplayState::ServiceUnreachableBlocked
-        | DisplayState::ServiceStarting { blocked: true } => StateColor::Blocked,
-        DisplayState::NotConnected
+        | DisplayState::ServiceStarting { blocked: true }
+        | DisplayState::Restoring {
+            step: RestoreStep::WaitingForNetwork | RestoreStep::Connecting,
+        } => StateColor::Blocked,
+        // Blue while the block is being set, and after sleep: never green before the tunnel is proven to carry traffic.
+        DisplayState::Restoring {
+            step: RestoreStep::Blocking,
+        }
+        | DisplayState::WakeCheck
+        | DisplayState::NotConnected
         | DisplayState::Connecting
         | DisplayState::Disconnecting
         | DisplayState::Switching { .. }
@@ -195,6 +220,14 @@ pub fn main_button(display: Option<&DisplayState>, view: &StatusView) -> MainBut
     };
     if matches!(display, Some(DisplayState::Reapplying { .. })) {
         button(Key::ButtonReconnecting, MainAction::None, SideAction::None)
+    } else if let Some(DisplayState::Restoring { step }) = display {
+        // Restoring is nobody's click to take back: only the red area ends it, once the block stands.
+        match step {
+            RestoreStep::Blocking => button(Key::ButtonBlocking, MainAction::None, SideAction::None),
+            RestoreStep::WaitingForNetwork | RestoreStep::Connecting => {
+                button(Key::ButtonConnecting, MainAction::None, unblock)
+            }
+        }
     } else if view.switching {
         button(Key::ButtonSwitching, MainAction::None, SideAction::None)
     } else if view.connecting {
@@ -798,6 +831,30 @@ pub fn location_of(host: &str, countries: &[Country], language: Language) -> Opt
     })
 }
 
+/// May the response time of `host` be measured without a connection? Only a single location: a valid host name that
+/// is an entry of the list without the mark `automatic` (so also not a country name built by Celata, which is
+/// always `automatic`), or a streaming server of the fixed table. "Best location" and every country name that
+/// leaves the place to hide.me are not.
+pub fn measurable_host(host: &str, countries: &[Country]) -> bool {
+    servers::is_valid_host(host)
+        && (countries
+            .iter()
+            .flat_map(|country| &country.servers)
+            .any(|server| server.host == host && !server.automatic)
+            || streaming::describe_host(host).is_some())
+}
+
+/// The texts of a response time: what stands at the place ("24 ms", "…", "No answer") and the sentence for screen
+/// readers. Both are empty when nothing is to be shown.
+pub fn latency_texts(reading: Option<&latency::Reading>, language: Language) -> (String, String) {
+    let Some(reading) = reading else {
+        return (String::new(), String::new());
+    };
+    let text = latency::display(reading).unwrap_or_else(|| i18n::text(language, Key::LatencyNoAnswer).to_owned());
+    let spoken = i18n::fill(i18n::text(language, Key::LatencySpoken), std::slice::from_ref(&text));
+    (text, spoken)
+}
+
 /// Location that the overview shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewLocation {
@@ -806,6 +863,9 @@ pub struct OverviewLocation {
     pub label: String,
     /// "Best location": the logo instead of the flag.
     pub best: bool,
+    /// Host of the shown location; empty for "Best location". The response time stands next to it only if it
+    /// belongs to this host.
+    pub host: String,
 }
 
 /// Location of a host: known from the list or the streaming table, otherwise its name.
@@ -815,11 +875,13 @@ fn host_location(host: &str, fallback: &str, countries: &[Country], language: La
             code: Some(code),
             label,
             best: false,
+            host: host.to_owned(),
         },
         None => OverviewLocation {
             code: None,
             label: fallback.to_owned(),
             best: false,
+            host: host.to_owned(),
         },
     }
 }
@@ -848,6 +910,7 @@ pub fn overview_location(
             code: None,
             label: i18n::text(language, Key::BestName).to_owned(),
             best: true,
+            host: String::new(),
         };
     }
     // The selected name follows the language if the host is known; otherwise the text from the list stays.
@@ -1140,8 +1203,8 @@ impl ExternalIp {
 // Menu of the tray icon
 // ---------------------------------------------------------------------------------------------------
 
-/// Put in front of the connected location in the menu. Slint passes no check marks to the system tray under
-/// Linux; once it does, `checked` is set already and this mark can go.
+/// Put in front of the continent that holds the connected location. The connected location itself carries the
+/// check mark of the desktop; a continent is a submenu, and Slint passes no check mark for those.
 pub const CURRENT_MARK: &str = "✓ ";
 
 /// Number of alternating sections of the location menu (`menu_slots`); `ui/tray.slint` has as many.
@@ -1161,7 +1224,7 @@ pub struct MenuPlace {
     /// Host chosen with this entry; `best` for "Best location".
     pub host: String,
     pub enabled: bool,
-    /// The connected location; its text then starts with [`CURRENT_MARK`].
+    /// The connected location: it becomes the entry with the check mark. Never a favourite.
     pub current: bool,
 }
 
@@ -1231,6 +1294,64 @@ pub struct TrayMenu {
     pub streaming: Vec<MenuPlace>,
     /// "Celata 0.9.0 is available".
     pub update: Option<String>,
+    /// "Try again", only after restoring ended with a reason.
+    pub retry: Option<MenuEntry>,
+}
+
+/// Did the places of the menu (locations and streaming) change? They decide whether the check mark has to be
+/// laid anew: the desktop decides only when it creates an entry whether the entry can carry a check mark, so a
+/// mark that moves needs new entries. A change that touches only the state text, the main button, the favourites
+/// or the hint about an update leaves the places alone. Without an old menu the places are new.
+pub fn places_changed(old: Option<&TrayMenu>, new: &TrayMenu) -> bool {
+    old.is_none_or(|old| old.locations != new.locations || old.streaming != new.streaming)
+}
+
+/// What to do with the places of the menu when the menu changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Places {
+    /// Hand over the places as they are.
+    Fill,
+    /// Hand them over empty now and fill them in the next turn of the event loop.
+    Clear,
+    /// A filling is due already: hand them over empty again, the filling uses the newest menu.
+    KeepEmpty,
+}
+
+/// Remembers whether the places are empty and wait to be filled. It decides only; Rust code outside does the
+/// setting and runs the timer. One instance per run of the program.
+#[derive(Debug, Default)]
+pub struct Renewal {
+    pending: bool,
+}
+
+impl Renewal {
+    /// A menu is handed over. `first`: the first menu of a (new) icon, `places_changed`: the places changed or
+    /// a location was chosen in the menu, which switches the check mark in the desktop.
+    pub fn change(&mut self, first: bool, places_changed: bool) -> Places {
+        if first {
+            self.pending = false;
+            return Places::Fill;
+        }
+        if self.pending {
+            return Places::KeepEmpty;
+        }
+        if places_changed {
+            self.pending = true;
+            Places::Clear
+        } else {
+            Places::Fill
+        }
+    }
+
+    /// The timer ran out. True if a filling was due; then nothing is due any more.
+    pub fn filled(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// A new icon: nothing is due.
+    pub fn reset(&mut self) {
+        self.pending = false;
+    }
 }
 
 /// What the menu is built from.
@@ -1265,7 +1386,7 @@ fn connected_host<'a>(display: Option<&DisplayState>, view: &'a StatusView) -> O
         .then_some(view.connected_host.as_str())
 }
 
-/// Text with the mark of the connected location in front.
+/// Text of a continent with the mark in front when the connected location lies in it.
 fn marked(label: String, current: bool) -> String {
     if current {
         format!("{CURRENT_MARK}{label}")
@@ -1346,6 +1467,10 @@ pub fn tray_menu(ctx: &TrayContext) -> TrayMenu {
         update: ctx
             .update
             .map(|version| i18n::fill(i18n::text(language, Key::UpdateAvailable), &[version.to_owned()])),
+        retry: ctx.view.retry_button.then(|| MenuEntry {
+            label: i18n::text(language, Key::RestoreRetryButton).to_owned(),
+            enabled: true,
+        }),
     }
 }
 
@@ -1406,7 +1531,7 @@ fn menu_countries(ctx: &TrayContext, is_current: &dyn Fn(&str) -> bool, reachabl
         }
     };
     let place = |label: String, host: &str| MenuPlace {
-        label: marked(label, is_current(host)),
+        label,
         host: host.to_owned(),
         enabled: reachable,
         current: is_current(host),
@@ -1415,7 +1540,7 @@ fn menu_countries(ctx: &TrayContext, is_current: &dyn Fn(&str) -> bool, reachabl
     for row in location_items(&list) {
         match row.kind {
             ItemKind::Location => countries.push(MenuCountry {
-                label: marked(free(row.country, row.free), is_current(&row.host)),
+                label: free(row.country, row.free),
                 code: row.code,
                 current: is_current(&row.host),
                 host: row.host,
@@ -1487,13 +1612,13 @@ fn menu_streaming(ctx: &TrayContext, is_current: &dyn Fn(&str) -> bool, reachabl
         .streaming
         .iter()
         .map(|server| MenuPlace {
-            label: marked(server.name(ctx.language), is_current(&server.host)),
+            label: server.name(ctx.language),
             host: server.host.clone(),
             enabled: reachable,
             current: is_current(&server.host),
         })
         .collect();
-    servers.sort_by_key(|place| names::sort_key(place.label.trim_start_matches(CURRENT_MARK)));
+    servers.sort_by_key(|place| names::sort_key(&place.label));
     servers
 }
 
@@ -1542,6 +1667,8 @@ pub enum MenuAction {
     OpenUpdate,
     About,
     Quit,
+    /// "Try again" after restoring failed.
+    Retry,
 }
 
 /// What Celata does for a choice in the menu.
@@ -1567,6 +1694,8 @@ pub enum MenuDecision {
     ShowAbout,
     /// Like closing the window with the switch "Keep running after closing" off.
     Quit,
+    /// Like the button "Try again": restore once more.
+    Retry,
     Nothing,
 }
 
@@ -1594,6 +1723,9 @@ pub fn menu_decision(action: &MenuAction, state: &MenuState) -> MenuDecision {
         MenuAction::About => MenuDecision::ShowAbout,
         MenuAction::Quit => MenuDecision::Quit,
         MenuAction::OpenUpdate => MenuDecision::OpenUpdate,
+        // An entry chosen after the reason is gone does nothing.
+        MenuAction::Retry if state.view.retry_button => MenuDecision::Retry,
+        MenuAction::Retry => MenuDecision::Nothing,
         MenuAction::Main => match button.action {
             MainAction::Connect => {
                 let target = if state.selected.is_empty() {
@@ -2128,24 +2260,100 @@ mod tests {
         assert_eq!(location_of("frankfurt.hideservers.net", &[], Language::De), None);
     }
 
-    fn place(code: Option<&str>, label: &str) -> OverviewLocation {
+    #[test]
+    fn texte_der_antwortzeit() {
+        use std::time::Duration;
+        assert_eq!(latency_texts(None, Language::De), (String::new(), String::new()));
+        let answer = latency::Reading::Answer(Duration::from_millis(24));
+        assert_eq!(
+            latency_texts(Some(&answer), Language::De),
+            ("24 ms".to_owned(), "Antwortzeit: 24 ms".to_owned())
+        );
+        assert_eq!(
+            latency_texts(Some(&answer), Language::En),
+            ("24 ms".to_owned(), "Response time: 24 ms".to_owned())
+        );
+        assert_eq!(
+            latency_texts(Some(&latency::Reading::NoAnswer), Language::De),
+            ("Keine Antwort".to_owned(), "Antwortzeit: Keine Antwort".to_owned())
+        );
+        assert_eq!(
+            latency_texts(Some(&latency::Reading::NoAnswer), Language::En),
+            ("No answer".to_owned(), "Response time: No answer".to_owned())
+        );
+        assert_eq!(latency_texts(Some(&latency::Reading::Measuring), Language::En).0, "…");
+        let below = latency::Reading::Answer(Duration::from_micros(400));
+        assert_eq!(latency_texts(Some(&below), Language::De).0, "< 1 ms");
+    }
+
+    #[test]
+    fn nur_einzelne_standorte_sind_messbar() {
+        let countries = parse_list(include_bytes!("../tests/fixtures/servers-2026-11-19.json")).unwrap();
+        let mut single = 0;
+        let mut main_entries = 0;
+        for server in countries.iter().flat_map(|country| &country.servers) {
+            assert_eq!(
+                measurable_host(&server.host, &countries),
+                !server.automatic,
+                "{}",
+                server.host
+            );
+            if server.automatic {
+                main_entries += 1;
+            } else {
+                single += 1;
+            }
+            if server.derived {
+                assert!(!measurable_host(&server.host, &countries), "{}", server.host);
+            }
+        }
+        assert!(single > 10 && main_entries > 3, "the fixture has both kinds");
+        for server in streaming::all() {
+            assert!(measurable_host(&server.host, &countries), "{}", server.host);
+            assert!(measurable_host(&server.host, &[]), "also while the list is loading");
+        }
+        for host in [
+            "",
+            "best",
+            "unbekannt.hideservers.net",
+            "evil.example.com",
+            "BERLIN.hideservers.net",
+            "berlin.hideservers.net.evil.com",
+            "-n.hideservers.net",
+        ] {
+            assert!(!measurable_host(host, &countries), "{host:?}");
+        }
+        assert!(
+            !measurable_host("berlin.hideservers.net", &[]),
+            "not before the list is loaded"
+        );
+    }
+
+    fn place(code: Option<&str>, label: &str, host: &str) -> OverviewLocation {
         OverviewLocation {
             code: code.map(str::to_owned),
             label: label.to_owned(),
             best: false,
+            host: host.to_owned(),
         }
     }
 
     #[test]
     fn uebersicht_zeigt_den_verbundenen_bekannten_server() {
         let location = overview_location("frankfurt.hideservers.net", None, "", "", &fixture(), Language::De);
-        assert_eq!(location, place(Some("DE"), "Deutschland, Frankfurt"));
+        assert_eq!(
+            location,
+            place(Some("DE"), "Deutschland, Frankfurt", "frankfurt.hideservers.net")
+        );
     }
 
     #[test]
     fn uebersicht_zeigt_den_verbundenen_unbekannten_server() {
         let location = overview_location("unbekannt.hideservers.net", None, "", "", &fixture(), Language::De);
-        assert_eq!(location, place(None, "unbekannt.hideservers.net"));
+        assert_eq!(
+            location,
+            place(None, "unbekannt.hideservers.net", "unbekannt.hideservers.net")
+        );
     }
 
     #[test]
@@ -2159,7 +2367,10 @@ mod tests {
             &countries,
             Language::De,
         );
-        assert_eq!(location, place(Some("AU"), "Australien, Automatisch"));
+        assert_eq!(
+            location,
+            place(Some("AU"), "Australien, Automatisch", "au.hideservers.net")
+        );
         let unknown = overview_location(
             "",
             None,
@@ -2168,7 +2379,7 @@ mod tests {
             &countries,
             Language::De,
         );
-        assert_eq!(unknown, place(None, "Irgendwo"));
+        assert_eq!(unknown, place(None, "Irgendwo", "unbekannt.hideservers.net"));
     }
 
     /// Feature 013: without a selection, or with the selection "best", the overview shows "Best location".
@@ -2182,7 +2393,8 @@ mod tests {
                     OverviewLocation {
                         code: None,
                         label: name.to_owned(),
-                        best: true
+                        best: true,
+                        host: String::new(),
                     },
                     "{selected:?}"
                 );
@@ -2197,7 +2409,10 @@ mod tests {
         let countries = fixture();
         // Connecting through "Best location": the target is shown.
         let target = overview_location("", Some("berlin.hideservers.net"), "best", "", &countries, Language::De);
-        assert_eq!(target, place(Some("DE"), "Deutschland, Berlin"));
+        assert_eq!(
+            target,
+            place(Some("DE"), "Deutschland, Berlin", "berlin.hideservers.net")
+        );
         // Connected wins over the target and over the selection.
         let connected = overview_location(
             "nl.hideservers.net",
@@ -2208,6 +2423,7 @@ mod tests {
             Language::De,
         );
         assert_eq!(connected.code.as_deref(), Some("NL"));
+        assert_eq!(connected.host, "nl.hideservers.net");
         assert!(!connected.best);
         // After disconnecting the selection "best" applies again, an own selection stays.
         assert!(overview_location("", None, "best", "", &countries, Language::De).best);
@@ -2220,7 +2436,7 @@ mod tests {
                 &countries,
                 Language::De
             ),
-            place(Some("DE"), "Deutschland, Berlin")
+            place(Some("DE"), "Deutschland, Berlin", "berlin.hideservers.net")
         );
         // An empty target counts as none.
         assert!(overview_location("", Some(""), "best", "", &countries, Language::De).best);
@@ -3306,6 +3522,23 @@ mod tests {
         assert!(password.startup_decided(crate::unit::Before::Start, crate::unit::GroupCheck::Member));
         password.start_answered(Err(crate::unit::StartFailure::NeedsPassword));
         result.push(("start braucht passwort", password));
+        // Restoring after a restart and checking after sleep (feature 021).
+        let mut restoring = Monitor::new();
+        restoring.expect_restore(crate::protection::Choice::Best, crate::state::RestoreOrigin::Startup);
+        state(&mut restoring, "clean", None, false);
+        result.push(("wiederherstellen: sperre wird gesetzt", restoring.clone()));
+        let now = std::time::Instant::now();
+        restoring.restore_tick(now, true, false);
+        result.push(("wiederherstellen: warte auf netzwerk", restoring.clone()));
+        restoring.restore_tick(now, true, true);
+        result.push(("wiederherstellen: verbinde", restoring.clone()));
+        restoring.finish_restore(crate::state::RestoreOutcome::Failed(
+            crate::state::RestoreFailure::NoNetwork,
+        ));
+        result.push(("wiederherstellen gescheitert", restoring));
+        let mut waking = connected();
+        assert!(waking.woke());
+        result.push(("nach dem ruhezustand", waking));
         result
     }
 
@@ -4240,9 +4473,10 @@ mod tests {
                 .into_iter()
                 .filter(|text| text.starts_with(CURRENT_MARK))
                 .collect();
-            // The location itself, and for a location of the list also its continent (not for streaming).
+            // Only the continent of a location of the list carries the mark in its text (not for streaming);
+            // the location itself carries the check mark of the desktop (`current`), never the mark in its text.
             let in_list = !host.starts_with("streaming-");
-            assert_eq!(marked.len(), 1 + usize::from(in_list), "{host}: {marked:?}");
+            assert_eq!(marked.len(), usize::from(in_list), "{host}: {marked:?}");
             if let MenuLocations::Ready(continents) = &menu.locations {
                 let marked_continents = continents.iter().filter(|continent| continent.current).count();
                 assert_eq!(marked_continents, usize::from(in_list), "{host}");
@@ -4253,7 +4487,7 @@ mod tests {
             assert!(
                 menu.favorites
                     .iter()
-                    .all(|place| !place.label.starts_with(CURRENT_MARK))
+                    .all(|place| !place.label.starts_with(CURRENT_MARK) && !place.current)
             );
         }
         // Without a connection no mark.
@@ -4274,6 +4508,222 @@ mod tests {
                 menu_texts(&menu).iter().all(|text| !text.contains(CURRENT_MARK.trim())),
                 "{name}"
             );
+        }
+    }
+
+    /// Every text of the menu that belongs to a location: country, "Automatic", place, streaming server.
+    fn location_labels(menu: &TrayMenu) -> Vec<String> {
+        all_places(menu).into_iter().map(|place| place.label).collect()
+    }
+
+    #[test]
+    fn die_marke_steht_nur_im_namen_von_erdteilen() {
+        let countries = real();
+        let streaming = streaming::all();
+        for language in Language::ALL {
+            for host in [
+                "nl.hideservers.net",
+                "fi.hideservers.net",
+                "fi2.hideservers.net",
+                "streaming-jp.hideservers.net",
+            ] {
+                let mut monitor = Monitor::new();
+                state(&mut monitor, "connected", Some(host), false);
+                let view = monitor.view();
+                let menu = tray_menu(&tray_ctx(&monitor, &view, &countries, &streaming, &[], language));
+                for label in location_labels(&menu)
+                    .into_iter()
+                    .chain(menu.favorites.iter().map(|place| place.label.clone()))
+                {
+                    assert!(!label.contains('✓'), "{language:?} {host}: {label:?}");
+                }
+                if let MenuLocations::Ready(continents) = &menu.locations {
+                    for continent in continents {
+                        assert_eq!(continent.label.contains('✓'), continent.current, "{language:?} {host}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hoechstens_ein_standort_ist_der_verbundene() {
+        let countries = real();
+        let streaming = streaming::all();
+        let favorites = vec!["nl.hideservers.net".to_owned()];
+        let mut hosts: Vec<String> = countries
+            .iter()
+            .flat_map(|country| country.servers.iter().map(|server| server.host.clone()))
+            .collect();
+        hosts.extend(streaming.iter().map(|server| server.host.clone()));
+        // A server that is in no list at all.
+        hosts.push("unknown.hideservers.net".to_owned());
+        for host in &hosts {
+            let mut monitor = Monitor::new();
+            state(&mut monitor, "connected", Some(host), false);
+            let view = monitor.view();
+            let menu = tray_menu(&tray_ctx(
+                &monitor,
+                &view,
+                &countries,
+                &streaming,
+                &favorites,
+                Language::En,
+            ));
+            let current = all_places(&menu).into_iter().filter(|place| place.current).count();
+            let known = host != "unknown.hideservers.net";
+            assert!(current <= 1, "{host}: {current}");
+            assert_eq!(current, usize::from(known), "{host}");
+            assert!(menu.favorites.iter().all(|place| !place.current), "{host}");
+        }
+        for (name, monitor) in menu_states() {
+            if matches!(name, "verbunden" | "wechsel" | "trenne" | "neuverbinden") {
+                continue;
+            }
+            let view = monitor.view();
+            let menu = tray_menu(&tray_ctx(
+                &monitor,
+                &view,
+                &countries,
+                &streaming,
+                &favorites,
+                Language::En,
+            ));
+            assert!(all_places(&menu).iter().all(|place| !place.current), "{name}");
+        }
+    }
+
+    #[test]
+    fn der_verbundene_standort_folgt_nur_dem_verbundenen_host() {
+        let countries = real();
+        let streaming = streaming::all();
+        let mut monitor = Monitor::new();
+        state(&mut monitor, "connected", Some("nl.hideservers.net"), false);
+        let view = monitor.view();
+        let mut ctx = tray_ctx(&monitor, &view, &countries, &streaming, &[], Language::En);
+        let first = tray_menu(&ctx);
+        // Another selection in the window changes nothing about the check mark.
+        ctx.selected = "at.hideservers.net";
+        let second = tray_menu(&ctx);
+        assert_eq!(first.locations, second.locations);
+        assert_eq!(first.streaming, second.streaming);
+    }
+
+    fn connected_menu(host: &str, language: Language) -> TrayMenu {
+        let mut monitor = Monitor::new();
+        state(&mut monitor, "connected", Some(host), false);
+        let view = monitor.view();
+        tray_menu(&tray_ctx(&monitor, &view, &real(), &streaming::all(), &[], language))
+    }
+
+    #[test]
+    fn places_changed_bei_wechsel_trennen_sprache_und_liste() {
+        let a = connected_menu("nl.hideservers.net", Language::En);
+        let b = connected_menu("at.hideservers.net", Language::En);
+        assert!(places_changed(None, &a), "no old menu");
+        assert!(!places_changed(Some(&a), &a));
+        assert!(places_changed(Some(&a), &b), "switch A to B");
+        let monitor = Monitor::new();
+        let view = monitor.view();
+        let disconnected = tray_menu(&tray_ctx(
+            &monitor,
+            &view,
+            &real(),
+            &streaming::all(),
+            &[],
+            Language::En,
+        ));
+        assert!(places_changed(Some(&a), &disconnected), "disconnect");
+        assert!(places_changed(Some(&disconnected), &a), "connect");
+        let german = connected_menu("nl.hideservers.net", Language::De);
+        assert!(places_changed(Some(&a), &german), "language");
+        // A new server list: a country less.
+        let mut countries = real();
+        countries.pop();
+        let mut monitor = Monitor::new();
+        state(&mut monitor, "connected", Some("nl.hideservers.net"), false);
+        let view = monitor.view();
+        let shorter = tray_menu(&tray_ctx(
+            &monitor,
+            &view,
+            &countries,
+            &streaming::all(),
+            &[],
+            Language::En,
+        ));
+        assert!(places_changed(Some(&a), &shorter), "new list");
+        // A changed list of streaming servers.
+        let mut fewer = streaming::all();
+        fewer.pop();
+        let streaming_changed = tray_menu(&tray_ctx(&monitor, &view, &real(), &fewer, &[], Language::En));
+        assert!(places_changed(Some(&a), &streaming_changed), "streaming");
+    }
+
+    #[test]
+    fn places_changed_nicht_bei_text_hauptknopf_favoriten_und_hinweis() {
+        let base = connected_menu("nl.hideservers.net", Language::En);
+        let mut other = base.clone();
+        other.status = "something else".into();
+        other.main.label = "other".into();
+        other.favorites = vec![MenuPlace {
+            label: "x".into(),
+            host: "x".into(),
+            enabled: true,
+            current: false,
+        }];
+        other.favorite_toggle.label = "toggle".into();
+        other.update = Some("Celata 9.9.9 is available".into());
+        other.side = None;
+        assert!(!places_changed(Some(&base), &other));
+    }
+
+    #[test]
+    fn erneuern_folgt_der_tabelle() {
+        // First menu of an icon: filled at once, nothing due.
+        let mut renewal = Renewal::default();
+        assert_eq!(renewal.change(true, true), Places::Fill);
+        assert!(!renewal.filled());
+        // Places changed: cleared, the filling is due.
+        assert_eq!(renewal.change(false, true), Places::Clear);
+        // Every further change before the filling keeps them empty, also one without changed places.
+        assert_eq!(renewal.change(false, false), Places::KeepEmpty);
+        assert_eq!(renewal.change(false, true), Places::KeepEmpty);
+        // The timer ran out: the filling was due, then nothing is due.
+        assert!(renewal.filled());
+        assert!(!renewal.filled());
+        // Afterwards as before.
+        assert_eq!(renewal.change(false, false), Places::Fill);
+        assert_eq!(renewal.change(false, true), Places::Clear);
+        assert!(renewal.filled());
+        // A new icon resets a due filling.
+        assert_eq!(renewal.change(false, true), Places::Clear);
+        renewal.reset();
+        assert!(!renewal.filled());
+        assert_eq!(renewal.change(false, false), Places::Fill);
+        // The first menu of a new icon wins over a due filling.
+        assert_eq!(renewal.change(false, true), Places::Clear);
+        assert_eq!(renewal.change(true, true), Places::Fill);
+        assert!(!renewal.filled());
+    }
+
+    #[test]
+    fn standorttexte_aendern_sich_mit_der_verbindung_nur_um_die_marke_am_erdteil() {
+        for language in Language::ALL {
+            let connected = connected_menu("nl.hideservers.net", language);
+            let monitor = Monitor::new();
+            let view = monitor.view();
+            let none = tray_menu(&tray_ctx(&monitor, &view, &real(), &streaming::all(), &[], language));
+            assert_eq!(location_labels(&connected), location_labels(&none), "{language:?}");
+            let names = |menu: &TrayMenu| -> Vec<String> {
+                match &menu.locations {
+                    MenuLocations::Ready(continents) => continents
+                        .iter()
+                        .map(|continent| continent.label.trim_start_matches(CURRENT_MARK).to_owned())
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            };
+            assert_eq!(names(&connected), names(&none), "{language:?}");
         }
     }
 
@@ -4445,14 +4895,7 @@ mod tests {
             let marks: usize = continent
                 .countries
                 .iter()
-                .map(|entry| {
-                    usize::from(entry.label.starts_with(CURRENT_MARK))
-                        + entry
-                            .places
-                            .iter()
-                            .filter(|place| place.label.starts_with(CURRENT_MARK))
-                            .count()
-                })
+                .map(|entry| usize::from(entry.current) + entry.places.iter().filter(|place| place.current).count())
                 .sum();
             assert_eq!(marks, 1, "{language:?}");
             for other in continents.iter().filter(|other| !other.current) {
@@ -4590,5 +5033,90 @@ mod tests {
                 }
             }
         }
+    }
+    // --- Restoring after a restart and checking after sleep ---
+
+    fn named(name: &str) -> Monitor {
+        menu_states()
+            .into_iter()
+            .find(|(candidate, _)| *candidate == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .1
+    }
+
+    #[test]
+    fn wiederherstellen_hauptknopf_nach_den_schritten() {
+        let blocking = named("wiederherstellen: sperre wird gesetzt");
+        let result = main_button(blocking.display(), &blocking.view());
+        assert_eq!(i18n::text(Language::De, result.label), "Internet wird gesperrt …");
+        assert_eq!((result.action, result.side), (MainAction::None, SideAction::None));
+        for name in ["wiederherstellen: warte auf netzwerk", "wiederherstellen: verbinde"] {
+            let monitor = named(name);
+            let result = main_button(monitor.display(), &monitor.view());
+            assert_eq!(i18n::text(Language::De, result.label), "Wird verbunden …", "{name}");
+            // The way out while the block stands: the red area.
+            assert_eq!(
+                (result.action, result.side),
+                (MainAction::None, SideAction::Unblock),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn wiederherstellen_farben_und_menue() {
+        let colors = [
+            ("wiederherstellen: sperre wird gesetzt", StateColor::Normal),
+            ("wiederherstellen: warte auf netzwerk", StateColor::Blocked),
+            ("wiederherstellen: verbinde", StateColor::Blocked),
+            ("wiederherstellen gescheitert", StateColor::Blocked),
+            ("nach dem ruhezustand", StateColor::Normal),
+        ];
+        for (name, color) in colors {
+            assert_eq!(state_color(named(name).display()), color, "{name}");
+        }
+        let countries = real();
+        let streaming = streaming::all();
+        // The way on after a failure is in the menu, in no other state; nothing names a host or an address.
+        for language in Language::ALL {
+            for (name, monitor) in menu_states() {
+                let view = monitor.view();
+                let menu = tray_menu(&tray_ctx(&monitor, &view, &countries, &streaming, &[], language));
+                assert_eq!(menu.retry.is_some(), name == "wiederherstellen gescheitert", "{name}");
+                for text in [&menu.status, &menu.main.label] {
+                    assert!(!contains_host_or_address(text), "{name}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wiederherstellen_menue_erneut_versuchen_gilt_nur_nach_dem_scheitern() {
+        let failed = named("wiederherstellen gescheitert");
+        let view = failed.view();
+        let state = |display, view| MenuState {
+            display,
+            view,
+            dialog_open: false,
+            selected: "best",
+            kill_switch: true,
+        };
+        assert_eq!(
+            menu_decision(&MenuAction::Retry, &state(failed.display(), &view)),
+            MenuDecision::Retry
+        );
+        // A choice that was made while the reason was still shown, but is gone now, does nothing.
+        let running = named("wiederherstellen: verbinde");
+        let view = running.view();
+        assert_eq!(
+            menu_decision(&MenuAction::Retry, &state(running.display(), &view)),
+            MenuDecision::Nothing
+        );
+    }
+
+    #[test]
+    fn kurzer_titel_nur_fuer_die_pruefung_nach_dem_ruhezustand() {
+        assert_eq!(short_title(Key::StateWakeCheckTitle), Key::StateWakeCheckShort);
+        assert_eq!(short_title(Key::StateConnectedTitle), Key::StateConnectedTitle);
     }
 }

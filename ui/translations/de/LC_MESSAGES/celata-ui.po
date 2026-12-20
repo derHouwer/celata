@@ -68,8 +68,8 @@ msgstr "Sperrt das Internet, solange keine VPN-Verbindung besteht. Ist sie aus, 
 msgid "Cancel"
 msgstr "Abbrechen"
 
-msgid "Celata starts after you log in, without connecting."
-msgstr "Celata startet nach der Anmeldung, ohne zu verbinden."
+msgid "Celata starts after you log in."
+msgstr "Celata startet nach der Anmeldung."
 
 msgid "Check for new versions"
 msgstr "Nach neuen Versionen suchen"
@@ -320,9 +320,6 @@ msgstr "Empfangen"
 msgid "Reconnect after (s)"
 msgstr "Neu verbinden nach (s)"
 
-msgid "Releases"
-msgstr "Releases"
-
 msgid "Remove"
 msgstr "Entfernen"
 
@@ -410,6 +407,9 @@ msgstr "Bei der Anmeldung starten"
 msgid "Start service"
 msgstr "Dienst starten"
 
+msgid "Choose another location"
+msgstr "Anderen Standort wählen"
+
 msgid "Streaming"
 msgstr "Streaming"
 
@@ -430,6 +430,9 @@ msgstr "Sperre aufheben"
 
 msgid "Unblock internet?"
 msgstr "Sperre aufheben?"
+
+msgid "Update available"
+msgstr "Update verfügbar"
 
 msgid "Use DNS over HTTPS"
 msgstr "DNS-over-HTTPS verwenden"

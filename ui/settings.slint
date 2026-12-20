@@ -155,6 +155,8 @@ export component SettingsView inherits VerticalLayout {
     in property <bool> autostart-foreign;
     // Notice about a foreign entry with its path, from Rust; empty: none.
     in property <string> autostart-note;
+    // Note under "Kill switch" when it is off (nothing is restored after a restart without it); empty: none.
+    in property <string> kill-switch-note;
     // The icon is in the system tray; otherwise closing quits Celata anyway.
     in property <bool> tray-shown: true;
     in property <bool> update-check;
@@ -276,7 +278,7 @@ export component SettingsView inherits VerticalLayout {
             VerticalLayout {
                 Toggle {
                     text: @tr("Start at login");
-                    description: @tr("Celata starts after you log in, without connecting.");
+                    description: @tr("Celata starts after you log in.");
                     checked: root.autostart;
                     enabled: !root.autostart-foreign;
                     toggled(on) => {
@@ -630,6 +632,16 @@ export component SettingsView inherits VerticalLayout {
                 checked: root.settings.kill-switch;
                 toggled(on) => {
                     root.setting-toggled("kill_switch", on);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 52px;
+                visible: root.kill-switch-note != "";
+                height: root.kill-switch-note == "" ? 0px : self.preferred-height;
+
+                Explanation {
+                    text: root.kill-switch-note;
                 }
             }
 

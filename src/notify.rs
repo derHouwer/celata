@@ -46,6 +46,14 @@ pub enum Event {
     /// The message of the window after a choice in the menu (a failure, or a notice such as "Already connected
     /// to the best location").
     ActionFailed(Phrase),
+    /// Celata began to restore the protection after a restart; the internet is blocked until it is done.
+    RestoreStarted,
+    /// The connection is restored.
+    Restored(Option<String>),
+    /// Restoring ended without a connection; the block stays.
+    RestoreFailed,
+    /// The block could not be set, or there is no service to set it: the internet is open.
+    NotProtected,
 }
 
 /// What is known about a display besides itself: the target of the running connection attempt.
@@ -54,11 +62,22 @@ pub struct Shown {
     pub display: Option<DisplayState>,
     /// `StatusView::connect_target` at that time.
     pub connect_target: Option<String>,
+    /// `StatusView::unprotected` at that time.
+    pub unprotected: bool,
 }
 
 /// The notification for the change from `prev` to `next`, if any. A switch reports only its result, reconnecting
 /// after a change of settings nothing, and the first display after the start nothing.
 pub fn event(prev: &Shown, next: &Shown) -> Option<Event> {
+    // The internet is open although a protection was remembered: also at the very first display.
+    if !prev.unprotected && next.unprotected {
+        return Some(Event::NotProtected);
+    }
+    // Restoring begins, also as the very first display after the start.
+    let restoring = |shown: &Shown| matches!(shown.display, Some(DisplayState::Restoring { .. }));
+    if !restoring(prev) && restoring(next) {
+        return Some(Event::RestoreStarted);
+    }
     let (Some(before), Some(after)) = (prev.display.as_ref(), next.display.as_ref()) else {
         return None;
     };
@@ -67,6 +86,8 @@ pub fn event(prev: &Shown, next: &Shown) -> Option<Event> {
         _ => None,
     };
     match (before, after) {
+        (DisplayState::Restoring { .. }, DisplayState::Connected { .. }) => Some(Event::Restored(server)),
+        (DisplayState::Restoring { .. }, DisplayState::Blocked) => Some(Event::RestoreFailed),
         (DisplayState::Connecting | DisplayState::ConnectingBlocked, DisplayState::Connected { .. }) => {
             Some(Event::Connected(server.or_else(|| prev.connect_target.clone())))
         }
@@ -124,6 +145,10 @@ pub fn body(event: &Event, language: Language, countries: &[Country]) -> String 
         Event::Lost { blocked: true } => i18n::text(language, Key::NotifyLostBlocked).to_owned(),
         Event::Blocked => i18n::text(language, Key::NotifyBlocked).to_owned(),
         Event::Unblocked => i18n::text(language, Key::NotifyUnblocked).to_owned(),
+        Event::RestoreStarted => i18n::text(language, Key::NotifyRestoreStarted).to_owned(),
+        Event::Restored(host) => fill(Key::NotifyRestored, host, Key::StateConnectedTitle),
+        Event::RestoreFailed => i18n::text(language, Key::NotifyRestoreFailed).to_owned(),
+        Event::NotProtected => i18n::text(language, Key::NotifyRestoreImpossible).to_owned(),
         Event::ActionFailed(message) => {
             let text = without_hosts(&message.render(language), countries, language);
             if look::contains_host_or_address(&text) {
@@ -333,7 +358,7 @@ mod tests {
     fn shown(display: DisplayState) -> Shown {
         Shown {
             display: Some(display),
-            connect_target: None,
+            ..Shown::default()
         }
     }
 
@@ -341,6 +366,7 @@ mod tests {
         Shown {
             display: Some(DisplayState::Connecting),
             connect_target: Some(target.to_owned()),
+            ..Shown::default()
         }
     }
 
@@ -366,6 +392,7 @@ mod tests {
                 Shown {
                     display: Some(DisplayState::ConnectingBlocked),
                     connect_target: Some(at.into()),
+                    ..Shown::default()
                 },
                 shown(DisplayState::Connected { server: None }),
                 Some(Event::Connected(Some(at.into()))),
@@ -699,5 +726,94 @@ mod tests {
         assert!(dedup.admit(&Event::Blocked));
         assert!(dedup.admit(&Event::Connected(Some("a".into()))));
         assert!(dedup.admit(&Event::Connected(Some("b".into()))));
+    }
+    fn restoring(step: crate::state::RestoreStep) -> Shown {
+        shown(DisplayState::Restoring { step })
+    }
+
+    fn unprotected(display: DisplayState) -> Shown {
+        Shown {
+            display: Some(display),
+            unprotected: true,
+            ..Shown::default()
+        }
+    }
+
+    #[test]
+    fn ereignisse_beim_wiederherstellen() {
+        use crate::state::RestoreStep::{Blocking, Connecting, WaitingForNetwork};
+        let at = "at.hideservers.net";
+        let cases = [
+            // The first display after the start already is the restoring.
+            (Shown::default(), restoring(Blocking), Some(Event::RestoreStarted)),
+            (
+                shown(DisplayState::NotConnected),
+                restoring(Blocking),
+                Some(Event::RestoreStarted),
+            ),
+            // The steps among themselves say nothing new.
+            (restoring(Blocking), restoring(WaitingForNetwork), None),
+            (restoring(WaitingForNetwork), restoring(Connecting), None),
+            (
+                restoring(Connecting),
+                connected(at),
+                Some(Event::Restored(Some(at.into()))),
+            ),
+            (
+                restoring(Connecting),
+                shown(DisplayState::Blocked),
+                Some(Event::RestoreFailed),
+            ),
+            (
+                restoring(WaitingForNetwork),
+                shown(DisplayState::Blocked),
+                Some(Event::RestoreFailed),
+            ),
+            // The internet is open although a protection was remembered.
+            (
+                restoring(Blocking),
+                unprotected(DisplayState::NotConnected),
+                Some(Event::NotProtected),
+            ),
+            (
+                Shown::default(),
+                unprotected(DisplayState::ServiceUnreachable),
+                Some(Event::NotProtected),
+            ),
+            // The check after sleep has no notification of its own, and "Connected" does not come twice.
+            (connected(at), shown(DisplayState::WakeCheck), None),
+            (shown(DisplayState::WakeCheck), connected(at), None),
+        ];
+        for (index, (before, after, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(event(&before, &after), expected, "Fall {index}");
+        }
+    }
+
+    #[test]
+    fn texte_beim_wiederherstellen_nennen_nur_den_ort() {
+        let countries = real();
+        let host = "berlin.hideservers.net";
+        let events = [
+            Event::RestoreStarted,
+            Event::Restored(Some(host.into())),
+            Event::Restored(None),
+            Event::RestoreFailed,
+            Event::NotProtected,
+        ];
+        for language in Language::ALL {
+            for event in &events {
+                let text = body(event, language, &countries);
+                assert!(!text.is_empty());
+                assert!(!look::contains_host_or_address(&text), "{event:?}: {text}");
+            }
+        }
+        assert_eq!(
+            body(&Event::Restored(Some(host.into())), Language::De, &countries),
+            "VPN-Verbindung wiederhergestellt: Deutschland, Berlin."
+        );
+        assert_eq!(
+            body(&Event::NotProtected, Language::En, &countries),
+            "Could not block the internet. Your connection is not protected."
+        );
     }
 }

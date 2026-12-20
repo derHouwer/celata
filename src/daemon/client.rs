@@ -7,6 +7,7 @@
 //! `/serverList` (it overwrites the configuration of the service, issue eventure/hide.client.linux#61) or
 //! `/token` cannot be triggered at all.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,8 +46,9 @@ impl Default for Timing {
 }
 
 /// State of the service. Only these fields are evaluated. Keys such as `publicKey`, `presharedKey` and
-/// `sessionToken` and details such as `endpoint` and `gateway` are deliberately not declared: they never
-/// end up in this type and therefore in no output.
+/// `sessionToken` and details such as `endpoint` are deliberately not declared: they never end up in this
+/// type and therefore in no output. `gateway` is read, because it is the address of the peer inside the tunnel
+/// (a private address that only the response time measurement uses).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ServiceState {
     pub code: String,
@@ -72,6 +74,38 @@ pub struct ServiceState {
     pub external_v4: Option<String>,
     #[serde(default, rename = "external_ipv6")]
     pub external_v6: Option<String>,
+    /// Peer address(es) inside the tunnel. Read leniently: a list or a single text, anything else is nothing.
+    #[serde(default, deserialize_with = "lenient_addresses")]
+    pub gateway: Vec<String>,
+}
+
+impl ServiceState {
+    /// The address of the peer inside the tunnel, IPv4 first. Only valid IP addresses count.
+    pub fn tunnel_peer(&self) -> Option<String> {
+        let addresses: Vec<IpAddr> = self.gateway.iter().filter_map(|text| text.parse().ok()).collect();
+        addresses
+            .iter()
+            .find(|address| address.is_ipv4())
+            .or(addresses.first())
+            .map(IpAddr::to_string)
+    }
+}
+
+/// A list of texts or a single text; everything else (`null`, a number, an object) gives an empty list, entries
+/// that are no text are skipped. It never fails: an unexpected value must not make the whole state unreadable.
+fn lenient_addresses<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => vec![text],
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -355,5 +389,63 @@ impl Watch {
                 .map(Some)
                 .map_err(|_| Error::InvalidResponse),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> ServiceState {
+        serde_json::from_str(json).expect("the state stays readable")
+    }
+
+    #[test]
+    fn gateway_as_a_list_a_text_or_missing() {
+        let list = parse(r#"{"code":"connected","host":"a","gateway":["10.0.0.1","fd00::1"]}"#);
+        assert_eq!(list.gateway, ["10.0.0.1", "fd00::1"]);
+        let text = parse(r#"{"code":"connected","host":"a","gateway":"10.128.0.1"}"#);
+        assert_eq!(text.gateway, ["10.128.0.1"]);
+        let missing = parse(r#"{"code":"connected","host":"a"}"#);
+        assert!(missing.gateway.is_empty());
+        assert_eq!(missing.tunnel_peer(), None);
+    }
+
+    #[test]
+    fn a_wrong_gateway_never_makes_the_state_unreadable() {
+        for value in [
+            "null",
+            "7",
+            "true",
+            r#"{"a":1}"#,
+            "[1,null,{\"b\":2}]",
+            r#"["10.0.0.1",3]"#,
+        ] {
+            let state = parse(&format!(
+                r#"{{"code":"connected","host":"nl.hideservers.net","rx":5,"DNS":["10.0.0.1"],"gateway":{value}}}"#
+            ));
+            assert_eq!(state.host.as_deref(), Some("nl.hideservers.net"), "{value}");
+            assert_eq!(state.rx, Some(5), "{value}");
+            assert_eq!(state.dns, ["10.0.0.1"], "{value}");
+        }
+        assert!(parse(r#"{"code":"connected","gateway":null}"#).gateway.is_empty());
+        assert!(parse(r#"{"code":"connected","gateway":7}"#).gateway.is_empty());
+        assert!(parse(r#"{"code":"connected","gateway":{"a":1}}"#).gateway.is_empty());
+        assert_eq!(
+            parse(r#"{"code":"connected","gateway":["10.0.0.1",3]}"#).gateway,
+            ["10.0.0.1"]
+        );
+    }
+
+    #[test]
+    fn the_peer_is_a_valid_address_and_ipv4_comes_first() {
+        let both = parse(r#"{"code":"connected","gateway":["fd00::1","10.0.0.1"]}"#);
+        assert_eq!(both.tunnel_peer().as_deref(), Some("10.0.0.1"));
+        let only_v6 = parse(r#"{"code":"connected","gateway":["fd00::1"]}"#);
+        assert_eq!(only_v6.tunnel_peer().as_deref(), Some("fd00::1"));
+        let junk = parse(r#"{"code":"connected","gateway":["not an address","; rm -rf","10.0.0.1:53"]}"#);
+        assert_eq!(junk.tunnel_peer(), None);
+        let mixed = parse(r#"{"code":"connected","gateway":["junk","10.9.8.7"]}"#);
+        assert_eq!(mixed.tunnel_peer().as_deref(), Some("10.9.8.7"));
     }
 }

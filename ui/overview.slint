@@ -150,6 +150,14 @@ export component OverviewView inherits VerticalLayout {
     // While connected: switching to a server other than the connected one is possible
     in property <bool> can-switch;
     in property <string> connected-host;
+    // Response time: value, whom it belongs to, the sentence for screen readers, and the host of the shown location
+    in property <string> latency-host;
+    in property <string> latency-text;
+    in property <string> latency-spoken;
+    in property <string> location-host;
+    // The value belongs to the location shown here
+    property <bool> latency-shown: root.latency-text != "" && root.latency-host != ""
+        && root.latency-host == root.location-host;
     // Favourites of both tabs, newest first
     in property <[FavoriteItem]> favorites;
     in property <string> main-label;
@@ -176,10 +184,6 @@ export component OverviewView inherits VerticalLayout {
     callback route-request();
     callback toggle-favorite(string);
     callback selection-changed(string);
-    // "Celata 0.9.0 is available" from Rust; empty: no hint (the check is off or found nothing newer).
-    in property <string> update-text;
-    // "Releases": Rust opens the fixed page with `xdg-open`.
-    callback open-update();
     // Start of the service, from `StatusView` in `src/state.rs`: button "Start service" (disabled while the
     // password prompt is open), section "Fix permanently" with its command, link to the setup guide.
     in property <bool> start-button-visible;
@@ -189,6 +193,10 @@ export component OverviewView inherits VerticalLayout {
     in property <bool> guide-link-visible;
     callback start-service-clicked();
     callback setup-guide-clicked();
+    // Why restoring after a restart ended without a connection, and the two ways on (`StatusView`). Empty: none.
+    in property <string> restore-reason;
+    in property <bool> restore-buttons-visible;
+    callback retry-restore-clicked();
 
     spacing: 16px;
     alignment: start;
@@ -241,8 +249,9 @@ export component OverviewView inherits VerticalLayout {
 
             // Text, message, command, button "Start service", "Fix permanently" and the link to the setup guide in one
             // block without spacing of its own: every part brings its distance to the part above, so that hidden parts
-            // leave no gap. The new parts are shown and hidden with `visible`/`height`, not with `if`: wrapping texts in
-            // an `if` block are measured as one line.
+            // leave no gap. Message and command are in `if` blocks, the other parts are switched with
+            // `visible`/`height`; neither leaves a gap when hidden. Slint before 1.19 measured wrapping texts in an
+            // `if` block as one line, so check this after an update of Slint.
             VerticalLayout {
                 spacing: 0px;
 
@@ -268,6 +277,43 @@ export component OverviewView inherits VerticalLayout {
                     padding-top: 8px;
                     CommandBox {
                         command: root.command;
+                    }
+                }
+
+                VerticalLayout {
+                    visible: root.restore-reason != "";
+                    height: root.restore-reason != "" ? self.preferred-height : 0px;
+                    padding-top: 8px;
+                    Text {
+                        text: root.restore-reason;
+                        wrap: word-wrap;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+                }
+
+                VerticalLayout {
+                    visible: root.restore-buttons-visible;
+                    height: root.restore-buttons-visible ? self.preferred-height : 0px;
+                    padding-top: 12px;
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        SecondaryButton {
+                            text: @tr("Try again");
+                            clicked => {
+                                root.retry-restore-clicked();
+                            }
+                        }
+
+                        SecondaryButton {
+                            text: @tr("Choose another location");
+                            clicked => {
+                                root.open-locations();
+                            }
+                        }
                     }
                 }
 
@@ -370,47 +416,13 @@ export component OverviewView inherits VerticalLayout {
         }
     }
 
-    // --- Hint about a new version ---
-    // One short line that does not wrap, therefore in an `if` block.
-    if root.update-text != "": Card {
-        HorizontalLayout {
-            padding: 14px;
-            spacing: 8px;
-
-            Text {
-                text: "•";
-                width: 12px;
-                font-size: 14px;
-                font-weight: 700;
-                color: Theme.accent-fg;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-
-            Text {
-                text: root.update-text;
-                horizontal-stretch: 1;
-                font-size: 13px;
-                font-weight: 600;
-                color: Theme.text;
-                vertical-alignment: center;
-            }
-
-            SecondaryButton {
-                text: @tr("Releases");
-                clicked => {
-                    root.open-update();
-                }
-            }
-        }
-    }
-
     // --- Location: a click opens "Locations" ---
     location := Card {
         min-height: 64px;
         background: location-touch.has-hover ? Theme.button-hover : Theme.card;
         accessible-role: button;
         accessible-label: @tr("Location: {}", root.location-label);
+        accessible-description: root.latency-shown ? root.latency-spoken : "";
         accessible-action-default => {
             root.open-locations();
         }
@@ -450,10 +462,28 @@ export component OverviewView inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 1;
 
-                    Text {
-                        text: @tr("Location");
-                        font-size: Theme.place;
-                        color: Theme.text-soft;
+                    // The response time stands at the right end of this line (feature 025). It has the same font as
+                    // the word "Location", so the line keeps its height with and without a value, and the name
+                    // below keeps its width.
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: @tr("Location");
+                            font-size: Theme.place;
+                            color: Theme.text-soft;
+                            horizontal-stretch: 1;
+                        }
+
+                        Text {
+                            text: root.latency-shown ? root.latency-text : "";
+                            font-size: Theme.place;
+                            color: Theme.text-soft;
+                            horizontal-alignment: right;
+                            wrap: no-wrap;
+                            accessible-role: text;
+                            accessible-label: root.latency-shown ? root.latency-spoken : "";
+                        }
                     }
 
                     Text {
